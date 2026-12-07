@@ -483,6 +483,8 @@ typedef struct {
     uint64_t         robust_list_len;
     uint64_t         sigmask;
     uint64_t         branch_budget;
+    uint64_t         extra_insns;
+    bool             slice_armed;
     /* Blocking metadata */
     uint64_t         futex_addr;
     uint32_t         futex_bitset;
@@ -501,6 +503,10 @@ typedef struct {
     uint32_t       total_spawned;
     uint32_t       used_slots;
     bool           sigactions_dirty;
+    uint64_t       rng_s[4];         /* Dedicated deterministic scheduler xoshiro256** state */
+    uint64_t       sched_seed;       /* Active scheduler seed */
+    uint64_t       sched_decisions;  /* Total randomized/fuzzed scheduling decisions */
+    size_t         fuzz_pos;         /* Byte cursor into vm->sched_fuzz_buf */
     guest_thread_t threads[DETHV_MAX_THREADS];
     ksigaction_t   sigactions[DETHV_MAX_SIGNALS];
 } sched_state_t;
@@ -525,6 +531,7 @@ void     sched_prepare_pmu(dethv_vm_t *vm);
 void     sched_account_pmu(dethv_vm_t *vm);
 bool     sched_wake_expired_timers(dethv_vm_t *vm);
 bool     sched_ensure_runnable(dethv_vm_t *vm);
+bool     sched_maybe_preempt_on_syscall(dethv_vm_t *vm, uint64_t sys_nr);
 
 /* Saved parent state for synchronous single-child fork() emulation (e.g. getpwnam helper) */
 typedef struct fork_frame {
@@ -620,6 +627,11 @@ struct dethv_vm {
     bool                   hc_input_set;
     uint64_t               hc_input_vaddr;
     size_t                 hc_input_max_len;
+
+    /* Fuzzer-driven scheduler byte stream (DETHV_SCHED_FUZZ) */
+    uint8_t               *sched_fuzz_buf;
+    size_t                 sched_fuzz_len;
+    size_t                 sched_fuzz_cap;
 
     /* Step execution & streaming output hooks */
     uint64_t               step_until_vmono_ns;

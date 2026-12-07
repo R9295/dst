@@ -41,8 +41,15 @@ static void print_usage(const char *prog) {
         "  --load-snap <file>    Reload VM directly from saved disk snapshot (.dhvs)\n"
         "  --bench-snap <N>      Take snapshot and benchmark N ultra-fast reload+execute iterations\n"
         "  --fuzz <N>            Run deterministic snapshot fuzzer for N iterations\n"
+        "  --fuzz-sched <N>      Run deterministic schedule/race fuzzer for N iterations\n"
         "  --fuzz-seed <u64>     Deterministic fuzzer mutation PRNG seed\n"
         "  --fuzz-max-len <N>    Max fuzzer input length in bytes (default: 64)\n"
+        "  --sched-rand          Enable deterministic PRNG-randomized thread & quantum scheduling\n"
+        "  --sched-fuzz          Enable byte-stream-driven scheduling (with --fuzz-sched / libdethv)\n"
+        "  --sched-seed <u64>    Dedicated deterministic scheduler PRNG seed (implies --sched-rand)\n"
+        "  --sched-min-quantum N Min cond-branches per slice in rand/fuzz sched (default: 1)\n"
+        "  --sched-max-quantum N Max cond-branches per slice in rand/fuzz sched (default: quantum)\n"
+        "  --sched-jitter <N>    Max extra single-stepped insns after branch (default: 16 in rand)\n"
         "  --no-pmu              Disable hardware ExRetCond preemptive scheduling\n"
         "  -h, --help            Show this help\n",
         prog, prog);
@@ -195,6 +202,11 @@ static int run_snapshot_fuzzer(dethv_vm_t *vm, dethv_snapshot_t *snap,
             fprintf(stderr, "[dethv-fuzz] snapshot restore failed at iter %" PRIu64 "\n", i);
             break;
         }
+        uint64_t iter_sched_seed = 0;
+        if (vm->cfg.sched_mode == DETHV_SCHED_RANDOM) {
+            iter_sched_seed = fuzzer_rng(&rng);
+            dethv_sched_set_seed(vm, iter_sched_seed);
+        }
         dethv_set_stdin(vm, mut, mlen);
         dethv_set_input(vm, mut, mlen);
 
@@ -237,14 +249,21 @@ static int run_snapshot_fuzzer(dethv_vm_t *vm, dethv_snapshot_t *snap,
                 crash_reasons[unique_crashes] = res.reason;
                 unique_crashes++;
                 fprintf(stderr, "[dethv-fuzz] NEW CRASH #%d at iter %" PRIu64 ": %s rip=0x%" PRIx64
-                                " cr2=0x%" PRIx64 " len=%zu hex=",
+                                " cr2=0x%" PRIx64 " len=%zu",
                         unique_crashes, i, dethv_stop_reason_str(res.reason),
                         res.fault_rip, res.fault_addr, mlen);
+                if (vm->cfg.sched_mode == DETHV_SCHED_RANDOM) {
+                    fprintf(stderr, " sched_seed=0x%" PRIx64, iter_sched_seed);
+                }
+                fprintf(stderr, " hex=");
                 for (size_t b = 0; b < mlen && b < 24; b++) fprintf(stderr, "%02x", mut[b]);
                 fprintf(stderr, "\n");
 
                 /* Verify 100% deterministic crash reproducibility immediately! */
                 dethv_snapshot_restore(vm, snap);
+                if (vm->cfg.sched_mode == DETHV_SCHED_RANDOM) {
+                    dethv_sched_set_seed(vm, iter_sched_seed);
+                }
                 dethv_set_stdin(vm, mut, mlen);
                 dethv_set_input(vm, mut, mlen);
                 dethv_run_result_t repro;
@@ -282,6 +301,179 @@ static int run_snapshot_fuzzer(dethv_vm_t *vm, dethv_snapshot_t *snap,
     return 0;
 }
 
+/* ================= Built-in Deterministic Schedule / Race Fuzzer ================= */
+
+static bool is_sched_bug(const dethv_run_result_t *res) {
+    if (res->reason == DETHV_STOP_CRASH_SEGV ||
+        res->reason == DETHV_STOP_CRASH_ABRT ||
+        res->reason == DETHV_STOP_CRASH_FPE  ||
+        res->reason == DETHV_STOP_CRASH_ILL  ||
+        res->reason == DETHV_STOP_CRASH_BUS  ||
+        res->reason == DETHV_STOP_DEADLOCK   ||
+        res->reason == DETHV_STOP_TIMEOUT) {
+        return true;
+    }
+    if (res->reason == DETHV_STOP_EXITED && res->exit_code != 0) {
+        return true;
+    }
+    return false;
+}
+
+static int run_sched_fuzzer(dethv_vm_t *vm, dethv_snapshot_t *snap,
+                            const uint8_t *stdin_data, size_t stdin_len,
+                            const uint8_t *input_data, size_t input_len,
+                            uint64_t iters, uint64_t fuzz_seed, size_t sched_max_len) {
+    bool byte_fuzz = (vm->cfg.sched_mode == DETHV_SCHED_FUZZ);
+    int cov_bps = dethv_cov_install_symbols(vm, snap);
+    fprintf(stderr,
+        "[dethv-sched-fuzz] mode=%s quantum=[%" PRIu64 ",%" PRIu64 "] jitter=%u cov_bps=%d iters=%" PRIu64 "\n",
+        byte_fuzz ? "fuzz-bytes" : "random-seed",
+        vm->cfg.sched_min_quantum,
+        vm->cfg.sched_max_quantum ? vm->cfg.sched_max_quantum : vm->cfg.preempt_quantum,
+        vm->cfg.sched_max_jitter, cov_bps, iters);
+
+    corpus_entry_t corpus[256];
+    int corpus_cnt = 0;
+    uint8_t *mut = NULL;
+    if (byte_fuzz) {
+        if (sched_max_len < 16) sched_max_len = 16;
+        uint8_t init_sched[32];
+        uint64_t init_rng = fuzz_seed ? fuzz_seed : 0x5C4ED001ULL;
+        for (size_t k = 0; k < sizeof(init_sched); k++) {
+            init_sched[k] = (uint8_t)fuzzer_rng(&init_rng);
+        }
+        size_t init_len = sizeof(init_sched) < sched_max_len ? sizeof(init_sched) : sched_max_len;
+        corpus[0].data = malloc(init_len);
+        memcpy(corpus[0].data, init_sched, init_len);
+        corpus[0].len = init_len;
+        corpus_cnt = 1;
+        mut = malloc(sched_max_len + 16);
+    }
+
+    uint64_t seen_hashes[512];
+    int seen_hash_cnt = 0;
+    uint64_t bug_keys[64];
+    dethv_stop_reason_t bug_reasons[64];
+    int unique_bugs = 0;
+    uint64_t total_bugs = 0;
+    uint64_t total_dirty_pages = 0;
+    uint64_t total_preempts = 0;
+    uint64_t rng = fuzz_seed ? fuzz_seed : 0x5C4ED123456789ABULL;
+
+    uint64_t t0 = wall_ns();
+
+    for (uint64_t i = 0; i < iters; i++) {
+        if (dethv_snapshot_restore(vm, snap) < 0) {
+            fprintf(stderr, "[dethv-sched-fuzz] snapshot restore failed at iter %" PRIu64 "\n", i);
+            break;
+        }
+        if (stdin_data) dethv_set_stdin(vm, stdin_data, stdin_len);
+        if (input_data) dethv_set_input(vm, input_data, input_len);
+
+        uint64_t iter_seed = 0;
+        size_t mlen = 0;
+        if (byte_fuzz) {
+            const corpus_entry_t *base = &corpus[fuzzer_rng(&rng) % (uint64_t)corpus_cnt];
+            mlen = (i == 0) ? base->len : mutate_input(&rng, base->data, base->len, mut, sched_max_len);
+            if (i == 0) memcpy(mut, base->data, mlen);
+            dethv_sched_set_fuzz_input(vm, mut, mlen);
+        } else {
+            iter_seed = fuzzer_rng(&rng);
+            dethv_sched_set_seed(vm, iter_seed);
+        }
+
+        uint64_t prev_cov = dethv_cov_get_count(vm);
+        dethv_run_result_t res;
+        dethv_run(vm, &res);
+        total_dirty_pages += res.dirty_pages;
+        total_preempts += res.preempts;
+
+        bool interesting = (dethv_cov_get_count(vm) > prev_cov);
+        uint64_t beh_hash = det_hash_u64(res.stdout_hash, (uint64_t)(uint32_t)res.exit_code);
+        beh_hash = det_hash_u64(beh_hash, (uint64_t)res.reason);
+        bool hash_new = true;
+        for (int k = 0; k < seen_hash_cnt; k++) {
+            if (seen_hashes[k] == beh_hash) { hash_new = false; break; }
+        }
+        if (hash_new && seen_hash_cnt < 512) {
+            seen_hashes[seen_hash_cnt++] = beh_hash;
+            interesting = true;
+        }
+
+        if (is_sched_bug(&res)) {
+            total_bugs++;
+            uint64_t bkey = res.fault_rip ^ (res.fault_addr << 1) ^ ((uint64_t)(uint32_t)res.exit_code << 32);
+            bool dup = false;
+            for (int c = 0; c < unique_bugs; c++) {
+                if (bug_keys[c] == bkey && bug_reasons[c] == res.reason) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && unique_bugs < 64) {
+                bug_keys[unique_bugs] = bkey;
+                bug_reasons[unique_bugs] = res.reason;
+                unique_bugs++;
+
+                fprintf(stderr,
+                    "[dethv-sched-fuzz] NEW BUG #%d at iter %" PRIu64 ": %s exit=%d rip=0x%" PRIx64
+                    " cr2=0x%" PRIx64 " preempts=%" PRIu64,
+                    unique_bugs, i, dethv_stop_reason_str(res.reason), res.exit_code,
+                    res.fault_rip, res.fault_addr, res.preempts);
+                if (byte_fuzz) {
+                    fprintf(stderr, " sched_len=%zu hex=", mlen);
+                    for (size_t b = 0; b < mlen && b < 24; b++) fprintf(stderr, "%02x", mut[b]);
+                    fprintf(stderr, "\n");
+                } else {
+                    fprintf(stderr, " sched_seed=0x%" PRIx64 "\n", iter_seed);
+                }
+
+                /* Verify 100% deterministic schedule reproduction immediately! */
+                dethv_snapshot_restore(vm, snap);
+                if (stdin_data) dethv_set_stdin(vm, stdin_data, stdin_len);
+                if (input_data) dethv_set_input(vm, input_data, input_len);
+                if (byte_fuzz) dethv_sched_set_fuzz_input(vm, mut, mlen);
+                else           dethv_sched_set_seed(vm, iter_seed);
+
+                dethv_run_result_t repro;
+                dethv_run(vm, &repro);
+                if (repro.reason != res.reason || repro.exit_code != res.exit_code ||
+                    repro.fault_rip != res.fault_rip || repro.state_hash != res.state_hash) {
+                    fprintf(stderr,
+                        "[dethv-sched-fuzz] ERROR: BUG REPRO MISMATCH! orig=0x%" PRIx64 " repro=0x%" PRIx64 "\n",
+                        res.state_hash, repro.state_hash);
+                    free(mut);
+                    for (int k = 0; k < corpus_cnt; k++) free(corpus[k].data);
+                    return 2;
+                }
+            }
+        }
+
+        if (byte_fuzz && interesting && corpus_cnt < 256) {
+            corpus[corpus_cnt].data = malloc(mlen ? mlen : 1);
+            if (mlen > 0) memcpy(corpus[corpus_cnt].data, mut, mlen);
+            corpus[corpus_cnt].len = mlen;
+            corpus_cnt++;
+        }
+    }
+
+    double secs = (double)(wall_ns() - t0) / 1e9;
+    double exec_per_sec = secs > 0 ? ((double)iters / secs) : 0.0;
+    fprintf(stderr,
+        "[dethv-sched-fuzz] Done: %" PRIu64 " execs in %.3fs (%.1f exec/s) | "
+        "avg_preempts=%.1f | avg_dirty=%.1f pages | cov=%" PRIu64 "/%d | "
+        "unique_states=%d | unique_bugs=%d (total=%" PRIu64 ")\n",
+        iters, secs, exec_per_sec,
+        (double)total_preempts / (double)(iters ? iters : 1),
+        (double)total_dirty_pages / (double)(iters ? iters : 1),
+        dethv_cov_get_count(vm), cov_bps, seen_hash_cnt,
+        unique_bugs, total_bugs);
+
+    free(mut);
+    for (int i = 0; i < corpus_cnt; i++) free(corpus[i].data);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     dethv_config_t cfg;
     dethv_config_default(&cfg);
@@ -299,8 +491,13 @@ int main(int argc, char **argv) {
     int         verify_runs = 0;
     uint64_t    bench_snap_iters = 0;
     uint64_t    fuzz_iters = 0;
+    uint64_t    fuzz_sched_iters = 0;
     uint64_t    fuzz_seed  = 0xF0220001ULL;
     size_t      fuzz_max_len = 64;
+    bool        sched_seed_set = false;
+    bool        sched_max_q_set = false;
+    bool        sched_jitter_set = false;
+    bool        quantum_set = false;
     bool        quiet = false;
     bool        show_stats = false;
     char       *guest_env[64];
@@ -329,6 +526,7 @@ int main(int argc, char **argv) {
             cfg.ram_size = strtoull(argv[++argi], NULL, 0) * 1024ULL * 1024ULL;
         } else if (strcmp(a, "--quantum") == 0 && argi + 1 < argc) {
             cfg.preempt_quantum = strtoull(argv[++argi], NULL, 0);
+            quantum_set = true;
         } else if (strcmp(a, "--max-syscalls") == 0 && argi + 1 < argc) {
             cfg.max_syscalls = strtoull(argv[++argi], NULL, 0);
         } else if (strcmp(a, "--max-preempts") == 0 && argi + 1 < argc) {
@@ -374,16 +572,48 @@ int main(int argc, char **argv) {
             bench_snap_iters = strtoull(argv[++argi], NULL, 0);
         } else if (strcmp(a, "--fuzz") == 0 && argi + 1 < argc) {
             fuzz_iters = strtoull(argv[++argi], NULL, 0);
+        } else if (strcmp(a, "--fuzz-sched") == 0 && argi + 1 < argc) {
+            fuzz_sched_iters = strtoull(argv[++argi], NULL, 0);
         } else if (strcmp(a, "--fuzz-seed") == 0 && argi + 1 < argc) {
             fuzz_seed = strtoull(argv[++argi], NULL, 0);
         } else if (strcmp(a, "--fuzz-max-len") == 0 && argi + 1 < argc) {
             fuzz_max_len = (size_t)strtoull(argv[++argi], NULL, 0);
+        } else if (strcmp(a, "--sched-rand") == 0) {
+            cfg.sched_mode = DETHV_SCHED_RANDOM;
+        } else if (strcmp(a, "--sched-fuzz") == 0) {
+            cfg.sched_mode = DETHV_SCHED_FUZZ;
+        } else if (strcmp(a, "--sched-seed") == 0 && argi + 1 < argc) {
+            cfg.sched_seed = strtoull(argv[++argi], NULL, 0);
+            sched_seed_set = true;
+            if (cfg.sched_mode == DETHV_SCHED_ROUND_ROBIN) {
+                cfg.sched_mode = DETHV_SCHED_RANDOM;
+            }
+        } else if (strcmp(a, "--sched-min-quantum") == 0 && argi + 1 < argc) {
+            cfg.sched_min_quantum = strtoull(argv[++argi], NULL, 0);
+        } else if (strcmp(a, "--sched-max-quantum") == 0 && argi + 1 < argc) {
+            cfg.sched_max_quantum = strtoull(argv[++argi], NULL, 0);
+            sched_max_q_set = true;
+        } else if (strcmp(a, "--sched-jitter") == 0 && argi + 1 < argc) {
+            cfg.sched_max_jitter = (uint32_t)strtoull(argv[++argi], NULL, 0);
+            sched_jitter_set = true;
         } else {
             fprintf(stderr, "Unknown option: %s\n", a);
             print_usage(argv[0]);
             return 1;
         }
         argi++;
+    }
+
+    if (fuzz_sched_iters > 0 && cfg.sched_mode == DETHV_SCHED_ROUND_ROBIN) {
+        cfg.sched_mode = DETHV_SCHED_RANDOM;
+    }
+    if (cfg.sched_mode != DETHV_SCHED_ROUND_ROBIN) {
+        if (!sched_jitter_set) {
+            cfg.sched_max_jitter = 16;
+        }
+        if (fuzz_sched_iters > 0 && !sched_max_q_set && !quantum_set) {
+            cfg.sched_max_quantum = 2048;
+        }
     }
 
     const char *guest_path = (argi < argc) ? argv[argi] : NULL;
@@ -493,7 +723,7 @@ int main(int argc, char **argv) {
     }
 
     /* Create primary VM */
-    cfg.capture_output = (quiet || bench_snap_iters > 0 || fuzz_iters > 0);
+    cfg.capture_output = (quiet || bench_snap_iters > 0 || fuzz_iters > 0 || fuzz_sched_iters > 0);
     dethv_vm_t *vm = dethv_create(&cfg);
     if (!vm) return 1;
 
@@ -514,6 +744,7 @@ int main(int argc, char **argv) {
         }
         if (stdin_data) dethv_set_stdin(vm, stdin_data, stdin_len);
         if (input_data) dethv_set_input(vm, input_data, input_len);
+        if (sched_seed_set) dethv_sched_set_seed(vm, cfg.sched_seed);
     } else {
         if (dethv_load_elf(vm, guest_path, guest_argc, guest_argv, guest_env) < 0) {
             dethv_destroy(vm);
@@ -524,7 +755,7 @@ int main(int argc, char **argv) {
 
         /* Configure snapshot trigger if requested */
         bool want_snap = (snap_sym != NULL || snap_addr != 0 || snap_on_stdin || snap_on_hc ||
-                          save_snap_path != NULL || bench_snap_iters > 0 || fuzz_iters > 0);
+                          save_snap_path != NULL || bench_snap_iters > 0 || fuzz_iters > 0 || fuzz_sched_iters > 0);
         if (snap_sym) {
             uint64_t addr = dethv_lookup_symbol(vm, snap_sym);
             if (!addr) {
@@ -627,6 +858,17 @@ int main(int argc, char **argv) {
         const uint8_t *fseed = input_data ? input_data : stdin_data;
         size_t flen = input_data ? input_len : stdin_len;
         int rc = run_snapshot_fuzzer(vm, snap, fseed, flen, fuzz_iters, fuzz_seed, fuzz_max_len);
+        dethv_snapshot_free(snap);
+        dethv_destroy(vm);
+        free(stdin_data);
+        free(input_data);
+        return rc;
+    }
+
+    /* Mode 3b: Deterministic Schedule / Race Fuzzer */
+    if (fuzz_sched_iters > 0 && snap) {
+        int rc = run_sched_fuzzer(vm, snap, stdin_data, stdin_len, input_data, input_len,
+                                  fuzz_sched_iters, fuzz_seed, fuzz_max_len);
         dethv_snapshot_free(snap);
         dethv_destroy(vm);
         free(stdin_data);

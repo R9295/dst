@@ -125,4 +125,19 @@ echo "================================================================"
 $DETHV --fuzz 100000 --fuzz-seed 0x1337 --fuzz-max-len 16 ./build/fuzz_hc_target_dyn
 
 echo ""
+echo "================================================================"
+echo "13. Randomized Scheduler 100% Determinism Verification (5x)"
+echo "================================================================"
+$DETHV --sched-rand --sched-seed 0x5C4ED123 --sched-max-quantum 512 --sched-jitter 16 --verify 5 --stats ./build/nondet_torture_dyn
+
+echo ""
+echo "================================================================"
+echo "14. Automatic Race Finding via Deterministic Schedule Fuzzing"
+echo "================================================================"
+$DETHV --fuzz-sched 500 --fuzz-seed 0x1337 --sched-min-quantum 0 --sched-max-quantum 64 --sched-jitter 16 ./build/race_target_dyn 2>&1 | tee ./build/dethv_race_fuzz.log
+grep -q "NEW BUG #" ./build/dethv_race_fuzz.log
+rm -f ./build/dethv_race_fuzz.log
+echo "  -> Confirmed: Schedule fuzzer automatically caught & reproduced data race!"
+
+echo ""
 echo "ALL TESTS PASSED!"

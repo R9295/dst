@@ -295,6 +295,8 @@ void net_wake_io_waiters(dethv_vm_t *vm) {
         if (t->state == THREAD_BLOCKED_IO) {
             t->state = THREAD_RUNNABLE;
             t->branch_budget = vm->cfg.preempt_quantum;
+            t->extra_insns = 0;
+            t->slice_armed = false;
         }
     }
 }

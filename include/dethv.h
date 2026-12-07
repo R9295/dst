@@ -29,18 +29,29 @@ typedef enum {
     DETHV_STOP_ERROR            /* Internal hypervisor error */
 } dethv_stop_reason_t;
 
+typedef enum {
+    DETHV_SCHED_ROUND_ROBIN = 0, /* Default: fixed quantum round-robin */
+    DETHV_SCHED_RANDOM      = 1, /* Deterministic PRNG-randomized thread + quantum + jitter */
+    DETHV_SCHED_FUZZ        = 2  /* Fuzzer byte-stream-driven thread + quantum + jitter */
+} dethv_sched_mode_t;
+
 typedef struct {
-    size_t   ram_size;          /* Guest physical RAM size (default 256MB) */
-    uint64_t seed;              /* Master deterministic PRNG seed */
-    uint64_t start_time_ns;     /* Initial deterministic UNIX epoch (ns) */
-    uint64_t preempt_quantum;   /* Retired conditional branches per thread slice (default 20000) */
-    uint64_t max_syscalls;      /* Deterministic timeout budget (0 = unlimited) */
-    uint64_t max_preempts;      /* Deterministic preempt budget (0 = unlimited) */
-    bool     trace_syscalls;    /* Print syscall trace */
-    bool     capture_output;    /* Capture stdout/stderr into internal buffers instead of host tty */
-    bool     enable_pmu;        /* Enable hardware ExRetCond zero-skid preemption (default true) */
-    bool     patch_rdrand;      /* Scan & patch RDRAND/RDSEED in executable pages (default true) */
-    bool     allow_host_ro;     /* Allow read-only access to host files/shared libs (default true) */
+    size_t             ram_size;          /* Guest physical RAM size (default 256MB) */
+    uint64_t           seed;              /* Master deterministic PRNG seed */
+    uint64_t           start_time_ns;     /* Initial deterministic UNIX epoch (ns) */
+    uint64_t           preempt_quantum;   /* Retired conditional branches per thread slice (default 20000) */
+    uint64_t           max_syscalls;      /* Deterministic timeout budget (0 = unlimited) */
+    uint64_t           max_preempts;      /* Deterministic preempt budget (0 = unlimited) */
+    bool               trace_syscalls;    /* Print syscall trace */
+    bool               capture_output;    /* Capture stdout/stderr into internal buffers instead of host tty */
+    bool               enable_pmu;        /* Enable hardware ExRetCond zero-skid preemption (default true) */
+    bool               patch_rdrand;      /* Scan & patch RDRAND/RDSEED in executable pages (default true) */
+    bool               allow_host_ro;     /* Allow read-only access to host files/shared libs (default true) */
+    dethv_sched_mode_t sched_mode;        /* Scheduler policy (default DETHV_SCHED_ROUND_ROBIN) */
+    uint64_t           sched_seed;        /* Dedicated scheduler PRNG seed (0 = derive from cfg.seed) */
+    uint64_t           sched_min_quantum; /* Min conditional branches per slice in RANDOM/FUZZ (default 1) */
+    uint64_t           sched_max_quantum; /* Max conditional branches per slice in RANDOM/FUZZ (0 = preempt_quantum) */
+    uint32_t           sched_max_jitter;  /* Max extra single-stepped insns after branch (0 = disabled) */
 } dethv_config_t;
 
 typedef struct {
@@ -90,6 +101,10 @@ void dethv_get_input_info(const dethv_vm_t *vm, uint64_t *guest_buf_vaddr, size_
 int  dethv_set_vfile(dethv_vm_t *vm, const char *path, const void *data, size_t len);
 int  dethv_set_vdir(dethv_vm_t *vm, const char *path);
 int  dethv_import_host_dir(dethv_vm_t *vm, const char *host_dir, const char *guest_dir);
+
+/* Deterministic scheduler fuzzing controls (call after snapshot restore to explore interleavings!) */
+void dethv_sched_set_seed(dethv_vm_t *vm, uint64_t seed);
+int  dethv_sched_set_fuzz_input(dethv_vm_t *vm, const void *data, size_t len);
 
 /* Read/write guest virtual memory */
 int dethv_read_virt(dethv_vm_t *vm, uint64_t vaddr, void *dst, size_t len);

@@ -2174,8 +2174,11 @@ done_syscall:
 
     if (!switched) {
         r->rax = (uint64_t)ret;
-        if (vm->pmu_available && sched_num_runnable(&vm->sched) > 1 &&
-            vm->sched.threads[vm->sched.current_idx].branch_budget <= DETHV_PMU_SLACK) {
+        if (!sched_maybe_preempt_on_syscall(vm, nr) &&
+            vm->cfg.sched_mode == DETHV_SCHED_ROUND_ROBIN &&
+            vm->pmu_available && sched_num_runnable(&vm->sched) > 1 &&
+            vm->sched.threads[vm->sched.current_idx].branch_budget <= DETHV_PMU_SLACK &&
+            !vm->shared->pmu_in_landing) {
             sched_switch_next(vm, true);
         }
     }

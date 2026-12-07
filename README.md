@@ -8,7 +8,7 @@
 - **100% Deterministic Execution** (single vCPU):
   - **Time & TSC**: `CR4.TSD = 1` traps `RDTSC` and `RDTSCP` in Ring 3 and emulates them directly inside Ring 0 (~60 ns, zero VMEXITs) against a deterministic virtual TSC. `CR4.PCE = 0` traps `RDPMC`; `#UD` traps AMD `RDPRU`. No vDSO (`AT_SYSINFO_EHDR` omitted), so `clock_gettime`, `gettimeofday`, `time`, and `nanosleep` route through the deterministic virtual clock (virtual sleeps complete instantaneously without wall-clock waiting).
   - **Randomness & Hardware RNG**: Deterministic `xoshiro256**` PRNG seeded via `--seed` mocks `getrandom(2)`, `/dev/urandom`, `/dev/random`, `/dev/hwrng`, `/proc/sys/kernel/random/uuid`, and `AT_RANDOM`. `RDRAND`/`RDSEED` are masked in `CPUID` **and** automatically scanned & patched in all executable pages (`src/x86_patch.c`, carefully distinguishing `RDSEED` from `RDPID`) so even binaries executing inline `rdrand`/`rdseed` without checking CPUID are 100% deterministically mocked on AMD SVM.
-  - **Zero-Skid Deterministic Multithreading**: Full Linux thread support (`clone`, `clone3`, `futex` wait/wake/bitset/requeue/wake_op, TLS `FS_BASE`, per-thread `XSAVE` FPU/SSE/AVX state, `pthread_mutex`, `pthread_cond`, `pthread_barrier`, atomic spinlocks). When multiple threads are runnable, uses AMD hardware `ExRetCond` (`0xD1` Retired Conditional Branches, `USR=1, OS=0`) LAPIC PMI overflow combined with a pure Ring-0 `#DB` single-step landing phase (zero VMEXITs) to preempt at the **exact** deterministic branch count with zero skid. Single-threaded execution pays zero PMU overhead.
+  - **Zero-Skid Deterministic Multithreading & Schedule Fuzzing**: Full Linux thread support (`clone`, `clone3`, `futex` wait/wake/bitset/requeue/wake_op, TLS `FS_BASE`, per-thread `XSAVE` FPU/SSE/AVX state, `pthread_mutex`, `pthread_cond`, `pthread_barrier`, atomic spinlocks). When multiple threads are runnable, uses AMD hardware `ExRetCond` (`0xD1` Retired Conditional Branches, `USR=1, OS=0`) LAPIC PMI overflow combined with a pure Ring-0 `#DB` single-step landing phase (zero VMEXITs) to preempt at the **exact** deterministic branch count with zero skid — plus optional sub-basic-block instruction jitter (`--sched-jitter`) and direct Ring-0 `#DB` landing for small quanta (`<= 1024`). Supports fixed round-robin (default), PRNG-randomized thread/quantum/futex-wake scheduling (`--sched-rand` / `--sched-seed`), fuzzer-byte-stream scheduling (`--sched-fuzz` / `dethv_sched_set_fuzz_input`), and built-in deterministic concurrency/race fuzzing (`--fuzz-sched`). Single-threaded execution pays zero PMU overhead.
   - **Deterministic Memory, Networking, `io_uring`, & VFS**:
     - Fixed non-ASLR memory layout, split KVM memory slots around the 3–4 GiB x86 MMIO/LAPIC hole (supporting multi-GiB guests like Solana Agave with `--ram 4096`), physical page recycling on `munmap`, coherent `MAP_SHARED` file mappings.
     - Deterministic PID/TID (`1000+`), sanitized environment (`--env K=V`) & `uname`, deterministic `stat`/`statx` metadata, isolated in-memory VFS (directories, `getdents64`, `rename`/`unlink`/`truncate`, `/proc/*`, `/sys/*`, `/etc/hosts`, zero writes to host disk and zero host `/proc`/`/sys`/`/dev`/`/tmp` leakage), `CR4.UMIP = 1`.
@@ -50,6 +50,12 @@ make test
 
 # Run built-in deterministic snapshot fuzzer (auto-snapshots on dethv_get_input() or read(0))
 ./build/dethv --fuzz 100000 --fuzz-seed 0x1337 --fuzz-max-len 16 ./build/fuzz_hc_target_dyn
+
+# Fuzz thread schedules to automatically find & deterministically reproduce data races
+./build/dethv --fuzz-sched 500 --fuzz-seed 0x1337 --sched-min-quantum 0 --sched-max-quantum 64 --sched-jitter 16 ./build/race_target_dyn
+
+# Replay a single randomized schedule deterministically (and verify bit-for-bit reproducibility)
+./build/dethv --sched-rand --sched-seed 0x5c4ed123 --sched-max-quantum 512 --sched-jitter 16 --verify 5 ./build/nondet_torture_dyn
 
 # Auto-snapshot at dethv_get_input(), save to disk, and replay any input in a fresh process
 ./build/dethv --save-snap hc.dhvs ./build/fuzz_hc_target_dyn

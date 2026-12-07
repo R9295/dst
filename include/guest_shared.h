@@ -97,6 +97,7 @@
 #define GS_OFF_FLUSH_TLB        0x128
 #define GS_OFF_PMU_NEED_PROG    0x130
 #define GS_OFF_PMU_HW_ON        0x138
+#define GS_OFF_PMU_EXTRA_INSNS  0x140
 
 #ifndef __ASSEMBLER__
 
@@ -148,6 +149,7 @@ typedef struct {
     uint64_t flush_tlb;          /* 0x128 */
     uint64_t pmu_need_prog;      /* 0x130: 1 = reprogram PERF_CTR0/CTL0 on next enter */
     uint64_t pmu_hw_on;          /* 0x138: 1 = PERF_CTL0 is currently enabled in HW */
+    uint64_t pmu_extra_insns;    /* 0x140: extra single-stepped insns after final branch */
 } guest_shared_t;
 
 #include <stddef.h>
@@ -163,6 +165,7 @@ _Static_assert(offsetof(guest_shared_t, pmu_ctl_no_pmi)  == GS_OFF_PMU_CTL_NO_PM
 _Static_assert(offsetof(guest_shared_t, flush_tlb)       == GS_OFF_FLUSH_TLB, "FLUSH_TLB offset");
 _Static_assert(offsetof(guest_shared_t, pmu_need_prog)   == GS_OFF_PMU_NEED_PROG, "PMU_NEED_PROG offset");
 _Static_assert(offsetof(guest_shared_t, pmu_hw_on)       == GS_OFF_PMU_HW_ON, "PMU_HW_ON offset");
+_Static_assert(offsetof(guest_shared_t, pmu_extra_insns) == GS_OFF_PMU_EXTRA_INSNS, "PMU_EXTRA_INSNS offset");
 
 #endif /* !__ASSEMBLER__ */
 #endif /* DETHV_GUEST_SHARED_H */

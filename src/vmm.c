@@ -33,9 +33,14 @@ void dethv_config_default(dethv_config_t *cfg) {
     cfg->max_preempts    = 0;
     cfg->trace_syscalls  = false;
     cfg->capture_output  = true;
-    cfg->enable_pmu      = true;
-    cfg->patch_rdrand    = true;
-    cfg->allow_host_ro   = true;
+    cfg->enable_pmu        = true;
+    cfg->patch_rdrand      = true;
+    cfg->allow_host_ro     = true;
+    cfg->sched_mode        = DETHV_SCHED_ROUND_ROBIN;
+    cfg->sched_seed        = 0;
+    cfg->sched_min_quantum = 1;
+    cfg->sched_max_quantum = 0;
+    cfg->sched_max_jitter  = 0;
 }
 
 const char *dethv_stop_reason_str(dethv_stop_reason_t reason) {
@@ -473,6 +478,7 @@ void dethv_destroy(dethv_vm_t *vm) {
     vfs_destroy(&vm->vfs);
     x86_patch_destroy(&vm->patches);
     free(vm->hc_input_buf);
+    free(vm->sched_fuzz_buf);
     free(vm->host_dirty_bitmap);
     free(vm->phys_free_list);
     if (vm->dirty_ring) munmap(vm->dirty_ring, DETHV_DIRTY_RING_BYTES);
@@ -818,12 +824,15 @@ static int run_vm_loop(dethv_vm_t *vm, dethv_run_result_t *res) {
                 } else if (reason == DETHV_EXIT_EXCEPTION) {
                     dethv_handle_exception(vm);
                 } else if (reason == DETHV_EXIT_PREEMPT) {
+                    guest_thread_t *cur = &vm->sched.threads[vm->sched.current_idx];
+                    uint64_t slice_branches = cur->branch_budget;
                     vm->det.preempt_count++;
-                    vm->det.total_branches += vm->cfg.preempt_quantum;
+                    vm->det.total_branches += slice_branches;
                     vm->shared->pmu_need_prog = 1;
                     /* Advance virtual clock proportionally to simulated CPU work (5ns/branch) */
-                    uint64_t slice_ns = vm->cfg.preempt_quantum * 5ULL;
-                    if (slice_ns < 10000) slice_ns = 10000;
+                    uint64_t slice_ns = slice_branches * 5ULL + cur->extra_insns * 2ULL;
+                    uint64_t min_slice_ns = (vm->cfg.sched_mode == DETHV_SCHED_ROUND_ROBIN) ? 10000ULL : 100ULL;
+                    if (slice_ns < min_slice_ns) slice_ns = min_slice_ns;
                     det_advance_time(&vm->det, slice_ns);
                     vm->shared->vtsc += (slice_ns * 25) / 10;
                     if (vm->cfg.max_preempts && vm->det.preempt_count >= vm->cfg.max_preempts) {

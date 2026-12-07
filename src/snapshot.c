@@ -5,7 +5,7 @@
 #include <sys/ioctl.h>
 
 #define DETHV_SNAP_MAGIC   0x53564844U /* "DHVS" */
-#define DETHV_SNAP_VERSION 4U
+#define DETHV_SNAP_VERSION 5U
 
 static uint64_t g_next_snap_id = 1;
 
@@ -258,11 +258,15 @@ int dethv_snapshot_restore(dethv_vm_t *vm, const dethv_snapshot_t *snap) {
 
         uint32_t slots = vm->sched.used_slots > snap->sched.used_slots
                          ? vm->sched.used_slots : snap->sched.used_slots;
-        vm->sched.pid           = snap->sched.pid;
-        vm->sched.next_tid      = snap->sched.next_tid;
-        vm->sched.current_idx   = snap->sched.current_idx;
-        vm->sched.total_spawned = snap->sched.total_spawned;
-        vm->sched.used_slots    = snap->sched.used_slots;
+        vm->sched.pid             = snap->sched.pid;
+        vm->sched.next_tid        = snap->sched.next_tid;
+        vm->sched.current_idx     = snap->sched.current_idx;
+        vm->sched.total_spawned   = snap->sched.total_spawned;
+        vm->sched.used_slots      = snap->sched.used_slots;
+        memcpy(vm->sched.rng_s, snap->sched.rng_s, sizeof(vm->sched.rng_s));
+        vm->sched.sched_seed      = snap->sched.sched_seed;
+        vm->sched.sched_decisions = snap->sched.sched_decisions;
+        vm->sched.fuzz_pos        = snap->sched.fuzz_pos;
         if (slots == 1) {
             guest_thread_t *dt = &vm->sched.threads[0];
             const guest_thread_t *st = &snap->sched.threads[0];
@@ -276,6 +280,8 @@ int dethv_snapshot_restore(dethv_vm_t *vm, const dethv_snapshot_t *snap) {
             dt->robust_list_len  = st->robust_list_len;
             dt->sigmask          = st->sigmask;
             dt->branch_budget    = st->branch_budget;
+            dt->extra_insns      = st->extra_insns;
+            dt->slice_armed      = st->slice_armed;
             dt->futex_addr       = st->futex_addr;
             dt->futex_bitset     = st->futex_bitset;
             dt->wake_time_ns     = st->wake_time_ns;

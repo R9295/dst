@@ -44,7 +44,7 @@ $(BUILD)/dethv: $(OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 # Test binaries (both dynamically-linked and statically-linked unmodified Linux ELF binaries!)
-tests: $(BUILD)/nondet_torture_dyn $(BUILD)/nondet_torture_static $(BUILD)/fuzz_target_dyn $(BUILD)/fuzz_target_static $(BUILD)/fuzz_hc_target_dyn $(BUILD)/fuzz_hc_target_static
+tests: $(BUILD)/nondet_torture_dyn $(BUILD)/nondet_torture_static $(BUILD)/fuzz_target_dyn $(BUILD)/fuzz_target_static $(BUILD)/fuzz_hc_target_dyn $(BUILD)/fuzz_hc_target_static $(BUILD)/race_target_dyn $(BUILD)/race_target_static
 
 $(BUILD)/nondet_torture_dyn: tests/nondet_torture.c | $(BUILD)
 	$(CC) -O2 -g -Wall -Wextra -pthread $< -o $@
@@ -62,6 +62,12 @@ $(BUILD)/fuzz_hc_target_dyn: tests/fuzz_hc_target.c include/dethv_guest.h | $(BU
 	$(CC) -O2 -g -Wall -Wextra -Iinclude -pthread $< -o $@
 
 $(BUILD)/fuzz_hc_target_static: tests/fuzz_hc_target.c include/dethv_guest.h | $(BUILD)
+	$(CC) -O2 -g -Wall -Wextra -Iinclude -static -pthread $< -o $@
+
+$(BUILD)/race_target_dyn: tests/race_target.c include/dethv_guest.h | $(BUILD)
+	$(CC) -O2 -g -Wall -Wextra -Iinclude -pthread $< -o $@
+
+$(BUILD)/race_target_static: tests/race_target.c include/dethv_guest.h | $(BUILD)
 	$(CC) -O2 -g -Wall -Wextra -Iinclude -static -pthread $< -o $@
 
 test: all

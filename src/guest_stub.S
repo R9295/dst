@@ -92,6 +92,17 @@ stub_enter_user:
     jmp .Ldo_iret
 
 .Larm_landing:
+    /* Stop PERF_CTL0 if left enabled (supports direct small-quantum #DB landing) */
+    cmpq $0, GS_OFF_PMU_HW_ON(%rax)
+    je .Larm_landing_flags
+    movq %rax, %rbx
+    movl $0xC0010000, %ecx
+    xorl %eax, %eax
+    xorl %edx, %edx
+    wrmsr
+    movq $0, GS_OFF_PMU_HW_ON(%rbx)
+    movq %rbx, %rax
+.Larm_landing_flags:
     /* Exact landing phase: IF=0, TF=1 */
     movq GS_OFF_RIP(%rax), %rcx
     movq %rcx, GS_OFF_PMU_PREV_RIP(%rax)
@@ -252,6 +263,7 @@ stub_isr_pmi:
     incq GS_OFF_PMU_OVERSHOOTS(%rbx)
     movq $0, GS_OFF_PMU_IN_LANDING(%rbx)
     movq $0, GS_OFF_PMU_LANDING_REM(%rbx)
+    movq $0, GS_OFF_PMU_EXTRA_INSNS(%rbx)
     andq $~0x300, 48(%rsp)
     popq %rdx
     popq %rcx
@@ -278,6 +290,10 @@ stub_isr_db:
     je .Ldb_not_landing
 
     incq GS_OFF_PMU_LANDING_STEPS(%rbx)
+
+    /* If branch countdown already reached 0, count sub-basic-block extra insns */
+    cmpq $0, GS_OFF_PMU_LANDING_REM(%rbx)
+    je .Ldb_extra_insn
 
     /* Decode instruction at pmu_prev_rip to detect conditional branch */
     movq GS_OFF_PMU_PREV_RIP(%rbx), %rsi
@@ -352,7 +368,19 @@ stub_isr_db:
     decq GS_OFF_PMU_LANDING_REM(%rbx)
     jnz .Ldb_not_branch
 
-    /* Exact deterministic branch quantum reached! */
+    /* If sub-basic-block instruction jitter is configured, step those insns next */
+    cmpq $0, GS_OFF_PMU_EXTRA_INSNS(%rbx)
+    jne .Ldb_not_branch
+    jmp .Ldb_preempt
+
+.Ldb_extra_insn:
+    cmpq $0, GS_OFF_PMU_EXTRA_INSNS(%rbx)
+    je .Ldb_preempt
+    decq GS_OFF_PMU_EXTRA_INSNS(%rbx)
+    jnz .Ldb_not_branch
+
+.Ldb_preempt:
+    /* Exact deterministic branch (+ jitter) quantum reached! */
     movq $0, GS_OFF_PMU_IN_LANDING(%rbx)
     andq $~0x300, 56(%rsp)                   /* Clear TF & IF in saved RFLAGS */
     popq %rsi

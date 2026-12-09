@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -22,6 +23,80 @@ static void handle_stop_sig(int sig) { (void)sig; g_stop_requested = 1; }
 #define MSR_GS_BASE         0xC0000101U
 #define MSR_KERNEL_GS_BASE  0xC0000102U
 #define MSR_TSC_AUX         0xC0000103U
+#define MSR_AMD64_LS_CFG    0xC0011020U
+#define AMD_LS_CFG_DIS_SPECLOCKMAP (1ULL << 54)
+#define DETHV_ZEN_MARKER    "/run/dethv-zen-workaround"
+
+/* Warn once per process on AMD Zen (Family 17h/19h) if SpecLockMap is not known
+ * to be disabled. Without MSRC001_1020[54]=1, speculative LOCK rollbacks can
+ * leave phantom increments in ExRetCond (0xD1), causing sporadic preemption drift. */
+static void check_amd_zen_speclockmap(void) {
+    static bool checked = false;
+    if (checked) return;
+    checked = true;
+
+    const char *no_warn = getenv("DETHV_NO_ZEN_WARN");
+    if (no_warn && no_warn[0] != '\0' && strcmp(no_warn, "0") != 0) return;
+
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __cpuid(0, eax, ebx, ecx, edx);
+    char vendor[13];
+    memcpy(vendor + 0, &ebx, 4);
+    memcpy(vendor + 4, &edx, 4);
+    memcpy(vendor + 8, &ecx, 4);
+    vendor[12] = '\0';
+    if (strcmp(vendor, "AuthenticAMD") != 0) return;
+
+    __cpuid(1, eax, ebx, ecx, edx);
+    unsigned int family = (eax >> 8) & 0xFU;
+    if (family == 0xFU) family += (eax >> 20) & 0xFFU;
+    if (family != 0x17U && family != 0x19U) return;
+
+    /* Direct MSR verification when running with MSR read permissions */
+    int fd0 = open("/dev/cpu/0/msr", O_RDONLY | O_CLOEXEC);
+    if (fd0 >= 0) {
+        long ncpus = sysconf(_SC_NPROCESSORS_CONF);
+        if (ncpus < 1) ncpus = 1;
+        bool all_ok = true;
+        long bad_cpu = -1;
+        for (long cpu = 0; cpu < ncpus; cpu++) {
+            int fd = (cpu == 0) ? fd0 : -1;
+            if (cpu > 0) {
+                char path[64];
+                snprintf(path, sizeof(path), "/dev/cpu/%ld/msr", cpu);
+                fd = open(path, O_RDONLY | O_CLOEXEC);
+                if (fd < 0) continue; /* offline CPU */
+            }
+            uint64_t val = 0;
+            ssize_t n = pread(fd, &val, sizeof(val), (off_t)MSR_AMD64_LS_CFG);
+            if (fd != fd0) close(fd);
+            if (n == (ssize_t)sizeof(val) && !(val & AMD_LS_CFG_DIS_SPECLOCKMAP)) {
+                all_ok = false;
+                bad_cpu = cpu;
+                break;
+            }
+        }
+        close(fd0);
+        if (!all_ok) {
+            fprintf(stderr,
+                "[dethv] WARNING: AMD Zen (family 0x%x) SpecLockMap is enabled "
+                "(MSRC001_1020[54]=0 on cpu%ld); ExRetCond (0xD1) may overcount past LOCK instructions.\n"
+                "        Fix: sudo scripts/zen_workaround.py\n",
+                family, bad_cpu);
+        }
+        return;
+    }
+
+    /* Non-root fallback: check tmpfs marker created by scripts/zen_workaround.py */
+    if (access(DETHV_ZEN_MARKER, R_OK) == 0) return;
+
+    fprintf(stderr,
+        "[dethv] WARNING: AMD Zen (family 0x%x) SpecLockMap workaround not verified "
+        "(%s not present and /dev/cpu/0/msr unreadable).\n"
+        "        ExRetCond (0xD1) may overcount past LOCK instructions. "
+        "Run: sudo scripts/zen_workaround.py (or set DETHV_NO_ZEN_WARN=1 if already applied externally).\n",
+        family, DETHV_ZEN_MARKER);
+}
 
 void dethv_config_default(dethv_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
@@ -451,6 +526,9 @@ dethv_vm_t *dethv_create(const dethv_config_t *cfg_in) {
 
     /* Check if AMD vPMU is available */
     vm->pmu_available = vm->cfg.enable_pmu;
+    if (vm->pmu_available) {
+        check_amd_zen_speclockmap();
+    }
 
     /* Initialize core deterministic subsystems */
     det_init(&vm->det, vm->cfg.seed, vm->cfg.start_time_ns);

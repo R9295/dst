@@ -140,4 +140,10 @@ rm -f ./build/dethv_race_fuzz.log
 echo "  -> Confirmed: Schedule fuzzer automatically caught & reproduced data race!"
 
 echo ""
+echo "================================================================"
+echo "15. Atomic LOCK Determinism Check (AMD Zen SpecLockMap regression, 5x)"
+echo "================================================================"
+$DETHV --quantum 1000000 --verify 5 --stats ./build/lock_determinism_dyn
+
+echo ""
 echo "ALL TESTS PASSED!"

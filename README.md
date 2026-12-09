@@ -25,6 +25,16 @@
 
 ## Build & Test
 
+On **AMD Zen CPUs (Family 17h/19h: Zen 1–4)**, disable the hardware `SpecLockMap` optimization once per host boot before running multithreaded workloads (otherwise speculative `LOCK` rollbacks can overcount `ExRetCond` `0xD1` by 1–2 branches, the same hardware quirk addressed by Mozilla `rr`'s `zen_workaround.py`):
+
+```bash
+sudo ./scripts/zen_workaround.py
+# Check status without modifying MSRs:
+sudo ./scripts/zen_workaround.py --check
+```
+
+Then build and run the test suite:
+
 ```bash
 make -j
 make test
@@ -89,5 +99,7 @@ make -j build/libdethv.a
 | `src/syscall.c` | x86_64 Linux syscall emulation |
 | `src/snapshot.c` | Zero-VMEXIT `PTE_D` snapshot take/restore + `.dhvs` disk serialization |
 | `src/main.c` | CLI runner, determinism verifier, snapshot benchmark, built-in snapshot fuzzer |
+| `scripts/zen_workaround.py` | Host helper to disable AMD Zen `SpecLockMap` (`MSRC001_1020[54]`) for exact `ExRetCond` counting |
 | `tests/nondet_torture.c` | Comprehensive multithreaded + RNG + clock + ASLR non-determinism torture test |
+| `tests/lock_determinism.c` | Multithreaded `LOCK`-heavy determinism regression test (catches active AMD Zen `SpecLockMap`) |
 | `tests/fuzz_target.c` | Unmodified Linux C binary with multi-stage crashes (`SIGFPE`, `SIGSEGV`, `SIGABRT`) |

@@ -70,3 +70,32 @@ uint64_t det_hash_bytes(uint64_t h, const void *data, size_t len) {
 uint64_t det_hash_u64(uint64_t h, uint64_t v) {
     return det_hash_bytes(h, &v, sizeof(v));
 }
+
+void dethv_det_init_ctx(dethv_det_ctx_t *out, uint64_t seed, uint64_t vtime_ns,
+                        uint64_t vmono_ns, uint64_t vtsc) {
+    if (!out) return;
+    uint64_t sm = seed ^ 0x243F6A8885A308D3ULL;
+    out->rng_s[0] = splitmix64(&sm);
+    out->rng_s[1] = splitmix64(&sm);
+    out->rng_s[2] = splitmix64(&sm);
+    out->rng_s[3] = splitmix64(&sm);
+    out->vtime_ns = vtime_ns;
+    out->vmono_ns = vmono_ns;
+    out->vtsc     = vtsc;
+}
+
+void dethv_det_save_ctx(const dethv_vm_t *vm, dethv_det_ctx_t *out) {
+    if (!vm || !out) return;
+    memcpy(out->rng_s, vm->det.s, sizeof(out->rng_s));
+    out->vtime_ns = vm->det.vtime_ns;
+    out->vmono_ns = vm->det.vmono_ns;
+    out->vtsc     = vm->shared ? vm->shared->vtsc : 0;
+}
+
+void dethv_det_load_ctx(dethv_vm_t *vm, const dethv_det_ctx_t *in) {
+    if (!vm || !in) return;
+    memcpy(vm->det.s, in->rng_s, sizeof(vm->det.s));
+    vm->det.vtime_ns = in->vtime_ns;
+    vm->det.vmono_ns = in->vmono_ns;
+    if (vm->shared) vm->shared->vtsc = in->vtsc;
+}

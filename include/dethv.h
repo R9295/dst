@@ -120,6 +120,37 @@ void dethv_set_output_cb(dethv_vm_t *vm, dethv_output_cb_t cb, void *ctx);
 uint64_t dethv_get_vmono_ns(const dethv_vm_t *vm);
 uint64_t dethv_get_vtime_ns(const dethv_vm_t *vm);
 
+/* Custom guest hypercall dispatch (syscalls 0x44455410..0x444554FF) */
+typedef bool (*dethv_hypercall_cb_t)(dethv_vm_t *vm, void *ctx,
+                                     uint64_t nr,
+                                     uint64_t a1, uint64_t a2, uint64_t a3,
+                                     uint64_t a4, uint64_t a5, uint64_t a6,
+                                     uint64_t *rax_out, bool *stop_vm);
+void dethv_set_hypercall_cb(dethv_vm_t *vm, dethv_hypercall_cb_t cb, void *ctx);
+
+/* Syscall guest-memory coherence hooks (invoked on normal Linux syscall guest reads/writes) */
+typedef void (*dethv_syscall_mem_read_cb_t)(dethv_vm_t *vm, void *ctx,
+                                            uint64_t guest_vaddr, void *data, size_t len);
+typedef void (*dethv_syscall_mem_write_cb_t)(dethv_vm_t *vm, void *ctx,
+                                             uint64_t guest_vaddr, const void *data, size_t len);
+void dethv_set_syscall_mem_hooks(dethv_vm_t *vm,
+                                 dethv_syscall_mem_read_cb_t on_read,
+                                 dethv_syscall_mem_write_cb_t on_write,
+                                 void *ctx);
+
+/* Per-thread deterministic PRNG + virtual clock context save/restore */
+typedef struct {
+    uint64_t rng_s[4];
+    uint64_t vtime_ns;
+    uint64_t vmono_ns;
+    uint64_t vtsc;
+} dethv_det_ctx_t;
+
+void dethv_det_init_ctx(dethv_det_ctx_t *out, uint64_t seed, uint64_t vtime_ns,
+                        uint64_t vmono_ns, uint64_t vtsc);
+void dethv_det_save_ctx(const dethv_vm_t *vm, dethv_det_ctx_t *out);
+void dethv_det_load_ctx(dethv_vm_t *vm, const dethv_det_ctx_t *in);
+
 /* Deterministic Virtual Network Peer Bridge (for host-side mock peers/validators) */
 typedef struct {
     uint32_t src_ip;            /* Host byte order (e.g., 0x0a000002 = 10.0.0.2) */

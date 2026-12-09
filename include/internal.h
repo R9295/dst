@@ -639,6 +639,14 @@ struct dethv_vm {
     dethv_output_cb_t      output_cb;
     void                  *output_cb_ctx;
 
+    /* Custom hypercall & syscall memory coherence hooks (e.g. GenMC integration) */
+    dethv_hypercall_cb_t         hypercall_cb;
+    void                        *hypercall_ctx;
+    dethv_syscall_mem_read_cb_t  syscall_mem_read_cb;
+    dethv_syscall_mem_write_cb_t syscall_mem_write_cb;
+    void                        *syscall_mem_ctx;
+    bool                         in_guest_syscall;
+
     /* Synchronous fork() child state */
     fork_frame_t          *fork_saved;
     int32_t                reaped_pids[16];

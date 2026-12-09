@@ -1006,3 +1006,19 @@ int dethv_run_step(dethv_vm_t *vm, uint64_t until_vmono_ns, bool stop_on_tx, det
     vm->stop_on_net_tx      = false;
     return rc;
 }
+
+void dethv_set_hypercall_cb(dethv_vm_t *vm, dethv_hypercall_cb_t cb, void *ctx) {
+    if (!vm) return;
+    vm->hypercall_cb  = cb;
+    vm->hypercall_ctx = ctx;
+}
+
+void dethv_set_syscall_mem_hooks(dethv_vm_t *vm,
+                                 dethv_syscall_mem_read_cb_t on_read,
+                                 dethv_syscall_mem_write_cb_t on_write,
+                                 void *ctx) {
+    if (!vm) return;
+    vm->syscall_mem_read_cb  = on_read;
+    vm->syscall_mem_write_cb = on_write;
+    vm->syscall_mem_ctx      = ctx;
+}

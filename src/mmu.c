@@ -440,6 +440,8 @@ bool mmu_handle_page_fault(dethv_vm_t *vm, uint64_t cr2, uint64_t errcode) {
 }
 
 int mmu_copy_to_guest(dethv_vm_t *vm, uint64_t dst_vaddr, const void *src, size_t len) {
+    uint64_t orig_dst = dst_vaddr;
+    size_t orig_len = len;
     const uint8_t *sp = (const uint8_t *)src;
     while (len > 0) {
         uint64_t page_off = dst_vaddr & (PAGE_SIZE - 1);
@@ -458,10 +460,17 @@ int mmu_copy_to_guest(dethv_vm_t *vm, uint64_t dst_vaddr, const void *src, size_
         sp += chunk;
         len -= chunk;
     }
+    if (orig_len > 0 && vm->in_guest_syscall && vm->syscall_mem_write_cb) {
+        vm->in_guest_syscall = false;
+        vm->syscall_mem_write_cb(vm, vm->syscall_mem_ctx, orig_dst, src, orig_len);
+        vm->in_guest_syscall = true;
+    }
     return 0;
 }
 
 int mmu_copy_from_guest(const dethv_vm_t *vm, void *dst, uint64_t src_vaddr, size_t len) {
+    uint64_t orig_src = src_vaddr;
+    size_t orig_len = len;
     uint8_t *dp = (uint8_t *)dst;
     while (len > 0) {
         uint64_t page_off = src_vaddr & (PAGE_SIZE - 1);
@@ -478,6 +487,12 @@ int mmu_copy_from_guest(const dethv_vm_t *vm, void *dst, uint64_t src_vaddr, siz
         src_vaddr += chunk;
         dp += chunk;
         len -= chunk;
+    }
+    if (orig_len > 0 && vm->in_guest_syscall && vm->syscall_mem_read_cb) {
+        dethv_vm_t *mvm = (dethv_vm_t *)vm;
+        mvm->in_guest_syscall = false;
+        mvm->syscall_mem_read_cb(mvm, mvm->syscall_mem_ctx, orig_src, dst, orig_len);
+        mvm->in_guest_syscall = true;
     }
     return 0;
 }

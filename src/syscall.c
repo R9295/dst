@@ -380,9 +380,10 @@ static int64_t handle_one_recvmsg(dethv_vm_t *vm, int fd, uint64_t msg_ptr, int 
     return n;
 }
 
+static void dethv_handle_linux_syscall(dethv_vm_t *vm);
+
 void dethv_handle_syscall(dethv_vm_t *vm) {
     user_regs_t *r = &vm->shared->regs;
-    guest_thread_t *cur = &vm->sched.threads[vm->sched.current_idx];
     uint64_t nr = r->rax;
     uint64_t a1 = r->rdi;
     uint64_t a2 = r->rsi;
@@ -391,8 +392,24 @@ void dethv_handle_syscall(dethv_vm_t *vm) {
     uint64_t a5 = r->r8;
     uint64_t a6 = r->r9;
 
+    /* ==================== Custom External Hypercalls (0x44455410..0x444554FF) ==================== */
+    if (nr >= 0x44455410ULL && nr <= 0x444554FFULL && vm->hypercall_cb) {
+        uint64_t rax_out = 0;
+        bool stop_vm = false;
+        if (vm->hypercall_cb(vm, vm->hypercall_ctx, nr, a1, a2, a3, a4, a5, a6,
+                             &rax_out, &stop_vm)) {
+            r->rax = rax_out;
+            if (stop_vm) {
+                vm->stop_reason = DETHV_STOP_EXITED;
+                vm->running = false;
+            }
+            return;
+        }
+    }
+
     /* ==================== DetHV Guest Hypercalls (0x44455400..0x44455404) ==================== */
     if (nr >= DETHV_HC_PING && nr <= DETHV_HC_PANIC) {
+        guest_thread_t *cur = &vm->sched.threads[vm->sched.current_idx];
         switch (nr) {
             case DETHV_HC_PING:
                 r->rax = DETHV_HC_MAGIC;
@@ -483,6 +500,22 @@ void dethv_handle_syscall(dethv_vm_t *vm) {
                 return;
         }
     }
+
+    vm->in_guest_syscall = true;
+    dethv_handle_linux_syscall(vm);
+    vm->in_guest_syscall = false;
+}
+
+static void dethv_handle_linux_syscall(dethv_vm_t *vm) {
+    user_regs_t *r = &vm->shared->regs;
+    guest_thread_t *cur = &vm->sched.threads[vm->sched.current_idx];
+    uint64_t nr = r->rax;
+    uint64_t a1 = r->rdi;
+    uint64_t a2 = r->rsi;
+    uint64_t a3 = r->rdx;
+    uint64_t a4 = r->r10;
+    uint64_t a5 = r->r8;
+    uint64_t a6 = r->r9;
 
     if (vm->snap_on_stdin_armed && nr == LINUX_SYS_read && (int)a1 == 0) {
         vm->snap_on_stdin_armed = false;

@@ -134,6 +134,7 @@ const char *dethv_stop_reason_str(dethv_stop_reason_t reason) {
         case DETHV_STOP_TIMEOUT:    return "TIMEOUT";
         case DETHV_STOP_DEADLOCK:   return "DEADLOCK";
         case DETHV_STOP_ERROR:      return "ERROR";
+        case DETHV_STOP_HYPERCALL:  return "HYPERCALL";
     }
     return "UNKNOWN";
 }
@@ -638,6 +639,11 @@ const uint8_t *dethv_get_stderr(const dethv_vm_t *vm, size_t *len_out) {
 void dethv_set_output_cb(dethv_vm_t *vm, dethv_output_cb_t cb, void *ctx) {
     vm->output_cb     = cb;
     vm->output_cb_ctx = ctx;
+}
+
+void dethv_set_hypercall_cb(dethv_vm_t *vm, dethv_hypercall_cb_t cb, void *ctx) {
+    vm->hypercall_cb     = cb;
+    vm->hypercall_cb_ctx = ctx;
 }
 
 uint64_t dethv_get_vmono_ns(const dethv_vm_t *vm) {

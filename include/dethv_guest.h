@@ -40,6 +40,10 @@
 #define DETHV_HC_DONE           0x44455403ULL
 #define DETHV_HC_PANIC          0x44455404ULL
 
+/* Range forwarded to the embedder's callback (dethv_set_hypercall_cb); -ENOSYS without one */
+#define DETHV_HC_USER_BASE      0x44455480ULL
+#define DETHV_HC_USER_LAST      0x444554FFULL
+
 /* Returned by DETHV_HC_PING when running inside DetHV ("DETHV") */
 #define DETHV_HC_MAGIC          0x4445544856ULL
 

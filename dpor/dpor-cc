@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# dpor-cc: compile C sources into a static ELF instrumented for dethv-dpor.
+#
+#   dpor-cc -o prog [clang flags: -I -D ...] file.c [more.c ...]
+#   build/dethv-dpor prog
+#
+# Sources are compiled the way GenMC compiles its inputs (-O0, GenMC's own <pthread.h>,
+# <stdlib.h>, ... first on the include path), run through dpor-instrument, and linked
+# with the guest runtime.
+#
+# Extra options:
+#   --keep <dir>          keep the intermediate IR in <dir>
+#   --unroll <N>          unroll loops N times (as genmc -unroll)
+#   --disable-spin-assume keep spin loops as loops (as genmc -disable-spin-assume)
+set -euo pipefail
+
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+build="${DPOR_BUILD:-$here/build}"
+genmc_src="${GENMC_SRC:-$here/../genmc}"
+llvm_config="${LLVM_CONFIG:-llvm-config-20}"
+bindir="$("$llvm_config" --bindir)"
+clang="${CLANG:-$bindir/clang}"
+cc="${CC:-gcc}"
+
+out=a.out
+keep=""
+cflags=()
+srcs=()
+iflags=()
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-o) out="$2"; shift 2 ;;
+	--keep) keep="$2"; shift 2 ;;
+	--unroll) iflags+=("--unroll=$2"); shift 2 ;;
+	--disable-spin-assume) iflags+=("--disable-spin-assume"); shift ;;
+	*.c | *.ll) srcs+=("$1"); shift ;;
+	*) cflags+=("$1"); shift ;;
+	esac
+done
+[ ${#srcs[@]} -gt 0 ] || { echo "dpor-cc: no input files" >&2; exit 2; }
+for f in "$build/dpor-instrument" "$build/dpor_rt.o"; do
+	[ -e "$f" ] || { echo "dpor-cc: $f is missing; run 'make' in $here first" >&2; exit 2; }
+done
+
+if [ -n "$keep" ]; then
+	tmp="$keep"
+	mkdir -p "$tmp"
+else
+	tmp="$(mktemp -d)"
+	trap 'rm -rf "$tmp"' EXIT
+fi
+
+# 1. C -> LLVM IR, unoptimised: one IR access per source access
+irs=()
+n=0
+for src in "${srcs[@]}"; do
+	if [[ "$src" == *.ll ]]; then
+		irs+=("$src")
+		continue
+	fi
+	ir="$tmp/in$n.ll"
+	n=$((n + 1))
+	"$clang" -O0 -Xclang -disable-O0-optnone -fno-discard-value-names -g \
+		"${cflags[@]}" -I"$genmc_src/lli/runtime-include/c" -I"$here/../include" \
+		-S -emit-llvm -o "$ir" "$src"
+	irs+=("$ir")
+done
+if [ ${#irs[@]} -gt 1 ]; then
+	"$bindir/llvm-link" -S -o "$tmp/linked.ll" "${irs[@]}"
+else
+	cp "${irs[0]}" "$tmp/linked.ll"
+fi
+
+# 2. GenMC's IR pipeline, then the DPOR pass
+"$build/dpor-instrument" "${iflags[@]}" --dump-genmc-ir="$tmp/genmc.ll" -o "$tmp/instrumented.ll" \
+	"$tmp/linked.ll"
+
+# 3. native code + runtime
+"$clang" -O1 -c -o "$tmp/prog.o" "$tmp/instrumented.ll"
+if ! "$cc" -static -o "$out" "$tmp/prog.o" "$build/dpor_rt.o" 2>"$tmp/link.err"; then
+	cat "$tmp/link.err" >&2
+	if grep -q "undefined reference to \`__VERIFIER_" "$tmp/link.err"; then
+		echo "dpor-cc: the program uses GenMC features the DPOR runtime does not implement yet:" >&2
+		grep -o "undefined reference to \`__VERIFIER_[A-Za-z0-9_]*" "$tmp/link.err" |
+			sed 's/.*`/    /' | sort -u >&2
+	fi
+	exit 1
+fi

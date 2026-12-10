@@ -484,6 +484,20 @@ void dethv_handle_syscall(dethv_vm_t *vm) {
         }
     }
 
+    /* ==================== Embedder-defined hypercalls (0x44455480..0x444554FF) ==================== */
+    if (nr >= DETHV_HC_USER_BASE && nr <= DETHV_HC_USER_LAST && vm->hypercall_cb) {
+        const uint64_t hc_args[6] = { a1, a2, a3, a4, a5, a6 };
+        bool stop = false;
+        vm->det.syscall_count++;
+        cur->last_sys = nr;
+        r->rax = vm->hypercall_cb(vm->hypercall_cb_ctx, vm, nr, hc_args, &stop);
+        if (stop) {
+            vm->running     = false;
+            vm->stop_reason = DETHV_STOP_HYPERCALL;
+        }
+        return;
+    }
+
     if (vm->snap_on_stdin_armed && nr == LINUX_SYS_read && (int)a1 == 0) {
         vm->snap_on_stdin_armed = false;
         r->rip -= 2;

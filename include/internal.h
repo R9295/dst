@@ -638,6 +638,8 @@ struct dethv_vm {
     bool                   stop_on_net_tx;
     dethv_output_cb_t      output_cb;
     void                  *output_cb_ctx;
+    dethv_hypercall_cb_t   hypercall_cb;
+    void                  *hypercall_cb_ctx;
 
     /* Synchronous fork() child state */
     fork_frame_t          *fork_saved;

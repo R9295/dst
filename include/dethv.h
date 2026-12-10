@@ -26,7 +26,8 @@ typedef enum {
     DETHV_STOP_NET_TX,          /* Guest transmitted UDP packet to external virtual peer */
     DETHV_STOP_TIMEOUT,         /* Exceeded deterministic syscall/branch budget */
     DETHV_STOP_DEADLOCK,        /* All threads blocked with no wakeups */
-    DETHV_STOP_ERROR            /* Internal hypervisor error */
+    DETHV_STOP_ERROR,           /* Internal hypervisor error */
+    DETHV_STOP_HYPERCALL        /* Embedder hypercall callback asked dethv_run() to return */
 } dethv_stop_reason_t;
 
 typedef enum {
@@ -115,6 +116,17 @@ const uint8_t *dethv_get_stdout(const dethv_vm_t *vm, size_t *len_out);
 const uint8_t *dethv_get_stderr(const dethv_vm_t *vm, size_t *len_out);
 typedef void (*dethv_output_cb_t)(void *ctx, int fd, const uint8_t *data, size_t len);
 void dethv_set_output_cb(dethv_vm_t *vm, dethv_output_cb_t cb, void *ctx);
+
+/*
+ * Embedder-defined guest hypercalls. Guest `syscall` numbers DETHV_HC_USER_BASE..DETHV_HC_USER_LAST
+ * (see dethv_guest.h) are forwarded to `cb` with args = rdi, rsi, rdx, r10, r8, r9; its return value
+ * becomes the guest's RAX. Setting *stop makes dethv_run() return with DETHV_STOP_HYPERCALL once the
+ * hypercall has completed; the next dethv_run() resumes the guest right after the `syscall`.
+ * With no callback installed these numbers return -ENOSYS like any unknown syscall.
+ */
+typedef uint64_t (*dethv_hypercall_cb_t)(void *ctx, dethv_vm_t *vm, uint64_t nr,
+                                         const uint64_t args[6], bool *stop);
+void dethv_set_hypercall_cb(dethv_vm_t *vm, dethv_hypercall_cb_t cb, void *ctx);
 
 /* Deterministic virtual clocks (nanoseconds) */
 uint64_t dethv_get_vmono_ns(const dethv_vm_t *vm);

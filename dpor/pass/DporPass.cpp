@@ -741,10 +741,17 @@ auto classifyRustFunction(StringRef mangled) -> RustClass
 	if (!isStd)
 		return RustClass::User;
 
+	/* Blocking and waking primitives are explored whoever calls them: a wake-up issued
+	 * from inside the machinery (a finishing thread unparking its scope's owner) must
+	 * be visible to the wait it ends */
+	for (StringRef prefix : {"std::sys::sync::", "std::thread::scoped"})
+		if (path.starts_with(prefix))
+			return RustClass::User;
+
 	static const char *const internal[] = {
 		"std::thread::lifecycle", "std::thread::builder",   "std::thread::id",
 		"std::thread::current",	  "std::thread::main_thread", "std::thread::spawnhook",
-		"std::thread::join_handle", "std::thread::functions::spawn", "std::thread::scoped",
+		"std::thread::join_handle", "std::thread::functions::spawn",
 		"std::sys::thread::",	  "std::sys::pal::",	    "std::sys::env",
 		"std::sys::thread_local", "std::sys::stdio",	    "std::sys::alloc",
 		"std::env::",		  "std::rt::",		    "std::panicking::",

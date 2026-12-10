@@ -242,10 +242,41 @@ void __dpor_store(void *p, uint64_t val, uint32_t desc)
 		   val & mask_of(size), 0);
 }
 
+/*
+ * Words that have been taken through the mutex operations. The pass rewrites the Mutex
+ * code it recognises; a lock or unlock it missed still reaches the hooks below as a
+ * compare-and-swap 0 -> 1 or an exchange with 0, and is routed to the same mutex
+ * operations so that one lock is never modelled in two different ways.
+ */
+#define DPOR_MAX_LOCKS 1024
+static uintptr_t lock_words[DPOR_MAX_LOCKS];
+static unsigned lock_count;
+
+static int mutex_op(unsigned op, void *m);
+
+static int is_lock_word(const void *p)
+{
+	for (unsigned i = 0; i < lock_count; i++)
+		if (lock_words[i] == (uintptr_t)p)
+			return 1;
+	return 0;
+}
+
+static void note_lock_word(const void *p)
+{
+	if (!is_lock_word(p) && lock_count < DPOR_MAX_LOCKS)
+		lock_words[lock_count++] = (uintptr_t)p;
+}
+
 uint64_t __dpor_rmw(void *p, uint64_t val, uint32_t desc)
 {
 	unsigned size = desc & 0xff, op = (desc >> 16) & 0xff;
 
+	if (size == 4 && op == DPOR_RMW_XCHG && (uint32_t)val == 0 && explored((uintptr_t)p) &&
+	    is_lock_word(p) && *(const uint32_t *)p == 1) {
+		mutex_op(DPOR_OP_MUTEX_UNLOCK, p);
+		return 1; /* was locked, nobody to wake */
+	}
 	if (!explored((uintptr_t)p)) {
 		uint64_t old = mem_get(p, size);
 		mem_put(p, size, rmw_apply(op, old, val, size));
@@ -268,6 +299,11 @@ struct dpor_cas_ret __dpor_cas(void *p, uint64_t expected, uint64_t desired, uin
 
 	expected &= mask_of(size);
 	desired &= mask_of(size);
+	if (size == 4 && expected == 0 && desired == 1 && explored((uintptr_t)p) && is_lock_word(p)) {
+		ret.ok = mutex_op(DPOR_OP_MUTEX_TRYLOCK, p) == 0;
+		ret.old = ret.ok ? 0 : 1;
+		return ret;
+	}
 	if (!explored((uintptr_t)p)) {
 		ret.old = mem_get(p, size);
 		ret.ok = ret.old == expected;
@@ -429,9 +465,14 @@ static int mutex_op(unsigned op, void *m)
 {
 	uint32_t *word = m;
 
-	if (explored((uintptr_t)m))
-		return (int)dpor_event(DPOR_DESC(op, 4, DPOR_ORD_SEQ_CST, 0, 0), (uint64_t)(uintptr_t)m,
-				       0, 0);
+	if (explored((uintptr_t)m)) {
+		int r = (int)dpor_event(DPOR_DESC(op, 4, DPOR_ORD_SEQ_CST, 0, 0),
+					(uint64_t)(uintptr_t)m, 0, 0);
+
+		if (op == DPOR_OP_MUTEX_LOCK || (op == DPOR_OP_MUTEX_TRYLOCK && r == 0))
+			note_lock_word(m);
+		return r;
+	}
 
 	/* Not explored (before the snapshot, or inside the standard library's own
 	 * machinery): the lock word in memory is the truth. A lock found taken is held by
@@ -691,6 +732,10 @@ void __dpor_futex_mutex_lock(uint32_t *state)
 {
 	const uint32_t desc = 4 | DPOR_ORD_ACQUIRE << 8 | DPOR_ORD_RELAXED << 16;
 
+	if (explored((uintptr_t)state) && is_lock_word(state)) {
+		mutex_op(DPOR_OP_MUTEX_LOCK, state);
+		return;
+	}
 	for (;;) {
 		struct dpor_cas_ret r = __dpor_cas(state, 0, 1, desc);
 

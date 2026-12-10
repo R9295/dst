@@ -1,0 +1,52 @@
+diff --git a/passes/passes/Transforms/ConfirmationAnnotationPass.cpp b/passes/passes/Transforms/ConfirmationAnnotationPass.cpp
+index 4e578e4..9c12a53 100644
+--- a/passes/passes/Transforms/ConfirmationAnnotationPass.cpp
++++ b/passes/passes/Transforms/ConfirmationAnnotationPass.cpp
+@@ -111,7 +111,7 @@ static auto spinEndsOnConfirmation(CallInst *ci) -> Instruction *
+ 		return getConfirmationCandidate(i);
+ 	}
+ 	if (auto *constant = dyn_cast<Constant>(endValue)) {
+-		if (constant->getType()->isIntegerTy() && constant->isZeroValue())
++		if (constant->getType()->isIntegerTy() && constant->isNullValue())
+ 			return getCommonConfirmationFromPreds(ci->getParent());
+ 	}
+ 	return nullptr;
+diff --git a/passes/passes/Transforms/LoadAnnotationPass.hpp b/passes/passes/Transforms/LoadAnnotationPass.hpp
+index a5c3816..97405dd 100644
+--- a/passes/passes/Transforms/LoadAnnotationPass.hpp
++++ b/passes/passes/Transforms/LoadAnnotationPass.hpp
+@@ -35,7 +35,7 @@ private:
+ 	Result result_;
+ };
+ 
+-class LoadAnnotationPass : public AnalysisInfoMixin<LoadAnnotationPass> {
++class LoadAnnotationPass : public PassInfoMixin<LoadAnnotationPass> {
+ public:
+ 	LoadAnnotationPass(LoadAnnotationAnalysisResult &LAI) : LAI_(LAI) {}
+ 
+diff --git a/passes/passes/Transforms/MDataCollectionPass.hpp b/passes/passes/Transforms/MDataCollectionPass.hpp
+index da89752..be693a9 100644
+--- a/passes/passes/Transforms/MDataCollectionPass.hpp
++++ b/passes/passes/Transforms/MDataCollectionPass.hpp
+@@ -87,7 +87,7 @@ private:
+ 	PassModuleInfo PMI;
+ };
+ 
+-class MDataCollectionPass : public AnalysisInfoMixin<MDataCollectionPass> {
++class MDataCollectionPass : public PassInfoMixin<MDataCollectionPass> {
+ public:
+ 	MDataCollectionPass(PassModuleInfo &PMI) : PMI(PMI) {}
+ 
+diff --git a/passes/passes/Transforms/MMDetectorPass.hpp b/passes/passes/Transforms/MMDetectorPass.hpp
+index a24d386..f12db26 100644
+--- a/passes/passes/Transforms/MMDetectorPass.hpp
++++ b/passes/passes/Transforms/MMDetectorPass.hpp
+@@ -38,7 +38,7 @@ private:
+ 	ModelType model{};
+ };
+ 
+-class MMDetectorPass : public AnalysisInfoMixin<MMDetectorPass> {
++class MMDetectorPass : public PassInfoMixin<MMDetectorPass> {
+ public:
+ 	MMDetectorPass(PassModuleInfo &PMI) : PMI(PMI) {}
+ 

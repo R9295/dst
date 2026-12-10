@@ -17,7 +17,7 @@
 # which the frontend (here: the guest) owns memory.
 
 GENMC_SRC   ?= $(abspath ../genmc)
-LLVM_CONFIG ?= llvm-config-20
+LLVM_CONFIG ?= llvm-config-23
 BUILD       := build
 JOBS        ?= $(shell nproc)
 
@@ -42,13 +42,21 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 # ---- GenMC -----------------------------------------------------------------------------
-$(GENMC_ON)/.built: | $(BUILD)
+# GenMC v0.20.0 needs a few one-line fixes to compile against LLVM 23. Applied once to
+# GENMC_SRC; skipped if they are already there.
+GENMC_PATCH := $(abspath patches/genmc-llvm23.patch)
+$(BUILD)/.genmc-patched: $(GENMC_PATCH) | $(BUILD)
+	git -C $(GENMC_SRC) apply --reverse --check $(GENMC_PATCH) 2>/dev/null || \
+		git -C $(GENMC_SRC) apply $(GENMC_PATCH)
+	touch $@
+
+$(GENMC_ON)/.built: $(BUILD)/.genmc-patched | $(BUILD)
 	cmake -S $(GENMC_SRC) -B $(GENMC_ON) -DCMAKE_BUILD_TYPE=Release \
 		-DLLVM_DIR=$(LLVM_PREFIX)/lib/cmake/llvm -DCMAKE_PREFIX_PATH=$(LLVM_PREFIX)/lib/cmake/llvm
 	cmake --build $(GENMC_ON) -j $(JOBS) --target genmc
 	touch $@
 
-$(GENMC_OFF)/.built: | $(BUILD)
+$(GENMC_OFF)/.built: $(BUILD)/.genmc-patched | $(BUILD)
 	cmake -S $(GENMC_SRC) -B $(GENMC_OFF) -DCMAKE_BUILD_TYPE=Release \
 		-DBUILD_LLI=OFF -DEMIT_NA_LABELS=OFF
 	cmake --build $(GENMC_OFF) -j $(JOBS) --target genmc_lib

@@ -17,7 +17,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 build="${DPOR_BUILD:-$here/build}"
 genmc_src="${GENMC_SRC:-$here/../genmc}"
-llvm_config="${LLVM_CONFIG:-llvm-config-20}"
+llvm_config="${LLVM_CONFIG:-llvm-config-23}"
 bindir="$("$llvm_config" --bindir)"
 clang="${CLANG:-$bindir/clang}"
 cc="${CC:-gcc}"

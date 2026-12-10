@@ -42,6 +42,10 @@ static cl::opt<bool> noSpinAssume("disable-spin-assume",
 				  cl::cat(cat));
 static cl::opt<int> unroll("unroll", cl::init(-1), cl::value_desc("N"),
 			   cl::desc("Unroll loops N times (default: no unrolling)"), cl::cat(cat));
+static cl::opt<bool> noGenmcPasses(
+	"no-genmc-passes",
+	cl::desc("Skip GenMC's IR pipeline (for IR not written against GenMC's headers, e.g. Rust)"),
+	cl::cat(cat));
 static cl::opt<bool> quiet("quiet", cl::desc("Do not print the instrumentation summary"),
 			   cl::cat(cat));
 
@@ -78,7 +82,8 @@ auto main(int argc, char **argv) -> int
 		conf.unroll = static_cast<unsigned>(unroll);
 
 	ModuleInfo modInfo(*mod);
-	LLVMModule::transformLLVMModule(*mod, modInfo, &conf);
+	if (!noGenmcPasses)
+		LLVMModule::transformLLVMModule(*mod, modInfo, &conf);
 	if (!dumpTransformed.empty())
 		LLVMModule::printLLVMModule(*mod, dumpTransformed);
 

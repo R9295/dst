@@ -225,7 +225,9 @@ uint64_t __dpor_load(const void *p, uint32_t desc)
 	if (!explored((uintptr_t)p))
 		return mem_get(p, size);
 	return dpor_event(DPOR_DESC(DPOR_OP_LOAD, size, (desc >> 8) & 0xff, 0, 0),
-			  (uint64_t)(uintptr_t)p, 0, 0);
+			  (uint64_t)(uintptr_t)p,
+			  (uint64_t)(uintptr_t)__builtin_return_address(0),
+			  (uint64_t)(uintptr_t)__builtin_frame_address(0));
 }
 
 void __dpor_store(void *p, uint64_t val, uint32_t desc)

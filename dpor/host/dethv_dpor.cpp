@@ -50,6 +50,7 @@ struct Options {
 	bool showOutput = false;
 	bool outcomes = false;
 	bool lockOpt = true;
+	unsigned spinLimit = 2;
 	uint64_t maxRuns = 0;
 	size_t ramMiB = 256;
 	std::string guest;
@@ -108,6 +109,27 @@ public:
 		known_.clear();
 	}
 
+	/* The run ended with a thread still waiting for a lock, a futex or a polled location:
+	 * nothing in this execution will ever let it continue */
+	[[nodiscard]] auto deadlocked() const -> std::optional<std::string>
+	{
+		if (end_ != End::Blocked || aborted_)
+			return std::nullopt;
+		for (size_t i = 0; i < threads_.size(); i++) {
+			const auto &t = threads_[i];
+			if (t.state != Thread::Parked || !t.waiting)
+				continue;
+			const auto op = DPOR_DESC_OP(t.desc);
+			if (op == DPOR_OP_MUTEX_LOCK)
+				return std::format("deadlock: thread {} waits forever for a lock", i);
+			if (op == DPOR_OP_FUTEX_WAIT || op == DPOR_OP_LOAD)
+				return std::format("deadlock: thread {} waits forever for a wake-up or for a "
+						   "value to change",
+						   i);
+		}
+		return std::nullopt;
+	}
+
 	[[nodiscard]] auto initialised() const -> bool { return inited_; }
 	[[nodiscard]] auto end() const -> End { return end_; }
 	[[nodiscard]] auto internalError() const -> const std::string & { return internalError_; }
@@ -132,6 +154,12 @@ private:
 	struct Thread {
 		enum State { Unstarted, Running, Parked, Finished, Blocked } state = Unstarted;
 		uint64_t desc = 0, a = 0, b = 0, c = 0; /* next action, valid while Parked */
+		/* Spin-wait detection: the thread's latest events were `sameLoads` loads of
+		 * lastLoadAddr that all returned lastLoadVal, issued by the same instruction
+		 * (b = its return address) in the same stack frame (c) */
+		uint64_t lastLoadAddr = 0, lastLoadVal = 0, lastLoadSite = 0, lastLoadFrame = 0;
+		unsigned sameLoads = 0;
+		bool waiting = false; /* GenMC parked it at a lock or a waiting read */
 	};
 	struct Region {
 		uint64_t start, size;
@@ -361,7 +389,56 @@ private:
 						  .release())};
 	}
 
+	/*
+	 * A read that only returns once the location no longer holds `expected` (a futex
+	 * wait, or a spin loop polling a location). With in-place revisiting GenMC parks
+	 * the thread at the read itself; otherwise the thread is blocked for good and
+	 * GenMC explores the executions in which the read sees another value.
+	 */
+	auto performWaitingRead(int tid, SAddr addr, ASize asize, MemOrdering ord, uint64_t mem,
+				uint64_t expected, Outcome &out) -> std::optional<uint64_t>
+	{
+		auto &t = threads_[tid];
+		const auto mask = maskOf(asize.get());
+		const EventDeps noDeps{};
+		std::optional<Annotation> annot;
+		if (opts_.lockOpt)
+			annot = Annotation{
+				AssumeType::User,
+				Annotation::ExprVP(NeExpr<ModuleVarID>::create(
+							   RegisterExpr<ModuleVarID>::create(asize.getBits(), 1U),
+							   ConcreteExpr<ModuleVarID>::create(
+								   asize.getBits(), SVal(expected & mask)))
+							   .release())};
+		auto r = driver_->handleRead(nullptr, pos(tid), SVal(mem), ord, addr, asize, nullptr,
+					     annot, noDeps);
+		const auto *v = unpack(tid, r, out);
+		if (!v)
+			return std::nullopt;
+		if ((v->get() & mask) == (expected & mask)) {
+			auto b = driver_->handleAssume(nullptr, pos(tid), AssumeType::User);
+			if (unpack(tid, b, out)) {
+				t.state = Thread::Blocked;
+				out = Outcome::Gone;
+			}
+			return std::nullopt;
+		}
+		return v->get() & mask;
+	}
+
 	auto perform(int tid) -> Outcome
+	{
+		auto out = performOp(tid);
+		auto &t = threads_[tid];
+		const auto op = DPOR_DESC_OP(t.desc);
+		t.waiting = out == Outcome::Retry &&
+			    (op == DPOR_OP_MUTEX_LOCK || op == DPOR_OP_FUTEX_WAIT || op == DPOR_OP_LOAD);
+		if (out == Outcome::Resume && DPOR_DESC_OP(t.desc) != DPOR_OP_LOAD)
+			t.sameLoads = 0;
+		return out;
+	}
+
+	auto performOp(int tid) -> Outcome
 	{
 		auto &t = threads_[tid];
 		const auto op = DPOR_DESC_OP(t.desc);
@@ -407,12 +484,29 @@ private:
 
 		switch (op) {
 		case DPOR_OP_LOAD: {
-			auto r = driver_->handleRead(nullptr, pos(tid), SVal(mem), ord, *addr, asize,
-						     nullptr, std::nullopt, noDeps);
-			const auto *v = unpack(tid, r, out);
-			if (!v)
-				return out;
-			deliver(tid, v->get() & maskOf(size));
+			uint64_t val;
+			const bool sameSite = t.sameLoads && t.lastLoadAddr == t.a && t.lastLoadSite == t.b &&
+					      t.lastLoadFrame == t.c;
+			if (opts_.spinLimit && sameSite && t.sameLoads + 1 >= opts_.spinLimit) {
+				/* The thread keeps polling this location: wait for it to change */
+				auto v = performWaitingRead(tid, *addr, asize, ord, mem, t.lastLoadVal, out);
+				if (!v)
+					return out;
+				val = *v;
+			} else {
+				auto r = driver_->handleRead(nullptr, pos(tid), SVal(mem), ord, *addr,
+							     asize, nullptr, std::nullopt, noDeps);
+				const auto *v = unpack(tid, r, out);
+				if (!v)
+					return out;
+				val = v->get() & maskOf(size);
+			}
+			t.sameLoads = (sameSite && t.lastLoadVal == val) ? t.sameLoads + 1 : 1;
+			t.lastLoadSite = t.b;
+			t.lastLoadFrame = t.c;
+			t.lastLoadAddr = t.a;
+			t.lastLoadVal = val;
+			deliver(tid, val);
 			return Outcome::Resume;
 		}
 		case DPOR_OP_STORE: {
@@ -584,30 +678,8 @@ private:
 			return Outcome::Resume;
 		}
 		case DPOR_OP_FUTEX_WAIT: {
-			/* Continue once the word no longer holds the expected value. With
-			 * in-place revisiting GenMC parks the thread at the read itself. */
-			std::optional<Annotation> annot;
-			if (opts_.lockOpt)
-				annot = Annotation{
-					AssumeType::User,
-					Annotation::ExprVP(
-						NeExpr<ModuleVarID>::create(
-							RegisterExpr<ModuleVarID>::create(asize.getBits(), 1U),
-							ConcreteExpr<ModuleVarID>::create(asize.getBits(),
-											  SVal(t.b)))
-							.release())};
-			auto r = driver_->handleRead(nullptr, pos(tid), SVal(mem), ord, *addr, asize,
-						     nullptr, annot, noDeps);
-			const auto *v = unpack(tid, r, out);
-			if (!v)
+			if (!performWaitingRead(tid, *addr, asize, ord, mem, t.b, out))
 				return out;
-			if ((v->get() & maskOf(size)) == (t.b & maskOf(size))) {
-				auto b = driver_->handleAssume(nullptr, pos(tid), AssumeType::User);
-				if (!unpack(tid, b, out))
-					return out;
-				t.state = Thread::Blocked;
-				return Outcome::Gone;
-			}
 			deliver(tid, 0);
 			return Outcome::Resume;
 		}
@@ -654,6 +726,9 @@ void usage(const char *argv0)
 		     "  --show-output             Pass the guest's stdout/stderr through\n"
 		     "  --trace                   Log every event as it is added to the graph\n"
 		     "  --max-runs <N>            Stop after N guest runs\n"
+		     "  --spin-limit <N>          A thread whose same instruction loads the same value from the\n"
+		     "                            same location N times in a row, with nothing else in between,\n"
+		     "                            waits for it to change (default 2, 0 = off)\n"
 		     "  --no-lock-opt             Do not annotate lock acquisitions (more blocked runs)\n"
 		     "  --ram <MiB>               Guest RAM (default 256)\n",
 		     argv0);
@@ -691,6 +766,8 @@ auto parseArgs(int argc, char **argv) -> Options
 			o.trace = true;
 		} else if (a == "--no-lock-opt") {
 			o.lockOpt = false;
+		} else if (a == "--spin-limit" && i + 1 < argc) {
+			o.spinLimit = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 0));
 		} else if (a == "--max-runs" && i + 1 < argc) {
 			o.maxRuns = std::strtoull(argv[++i], nullptr, 0);
 		} else if (a == "--ram" && i + 1 < argc) {
@@ -823,6 +900,7 @@ auto main(int argc, char **argv) -> int
 	size_t maxThreads = 1;
 	std::map<std::string, uint64_t> failures, outcomes;
 	std::string internal;
+	bool deadlock = false;
 
 	do {
 		const bool errorReplay = driver->handleExecutionStart();
@@ -839,6 +917,11 @@ auto main(int argc, char **argv) -> int
 
 		if (res.reason == DETHV_STOP_HYPERCALL) {
 			/* ended by GenMC: complete, blocked, or error */
+			if (auto dl = ex.deadlocked(); dl && !errorReplay) {
+				++failedRuns;
+				++failures[*dl];
+				deadlock = !opts.keepGoing;
+			}
 		} else if (res.reason == DETHV_STOP_EXITED || res.reason == DETHV_STOP_CRASH_SEGV ||
 			   res.reason == DETHV_STOP_CRASH_ILL || res.reason == DETHV_STOP_CRASH_FPE ||
 			   res.reason == DETHV_STOP_CRASH_ABRT || res.reason == DETHV_STOP_CRASH_BUS ||
@@ -863,7 +946,7 @@ auto main(int argc, char **argv) -> int
 		driver->handleExecutionEnd();
 		if (opts.outcomes && driver->getResult().explored > completeBefore)
 			++outcomes[stdoutOf(vm)];
-		if (!internal.empty() || (opts.maxRuns && runs >= opts.maxRuns))
+		if (!internal.empty() || deadlock || (opts.maxRuns && runs >= opts.maxRuns))
 			break;
 	} while (!driver->done());
 
@@ -874,6 +957,8 @@ auto main(int argc, char **argv) -> int
 		std::printf("%s%s", result.message.c_str(), result.message.back() == '\n' ? "" : "\n");
 	if (!internal.empty())
 		std::printf("*** Exploration aborted: %s\n", internal.c_str());
+	else if (deadlock)
+		std::printf("*** Verification unsuccessful: Deadlock\n");
 	else if (result.status)
 		std::printf("*** Verification unsuccessful: %s\n",
 			    std::format("{}", *result.status).c_str());

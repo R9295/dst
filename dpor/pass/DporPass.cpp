@@ -21,6 +21,7 @@
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Transforms/IPO/AlwaysInliner.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 
 using namespace llvm;
@@ -677,6 +678,28 @@ void lowerRustMutexes(Module &M)
 }
 
 /*
+ * Unoptimised Rust reaches every atomic instruction through a chain of small functions in
+ * core::sync::atomic (AtomicUsize::load -> atomic_load -> the instruction). Inlining them
+ * puts each atomic operation at the place the program wrote it, which is what lets the
+ * explorer tell a loop polling one location from unrelated loads.
+ */
+void inlineRustAtomicHelpers(Module &M, ModuleAnalysisManager &AM)
+{
+	for (auto &F : M) {
+		if (F.isDeclaration())
+			continue;
+		auto dem = llvm::demangle(F.getName().str());
+		StringRef d(dem);
+		if (!d.starts_with("core::sync::atomic::") && !d.starts_with("<core::sync::atomic::"))
+			continue;
+		F.removeFnAttr(Attribute::NoInline);
+		F.removeFnAttr(Attribute::OptimizeNone);
+		F.addFnAttr(Attribute::AlwaysInline);
+	}
+	AlwaysInlinerPass().run(M, AM);
+}
+
+/*
  * The standard library's own bookkeeping around threads (the thread-id counter, the
  * handles' reference counts, locks around the environment and the stack-guard tables...)
  * is full of atomics. Exploring their interleavings multiplies the state space by
@@ -799,6 +822,7 @@ auto DporPass::run(Module &M, ModuleAnalysisManager &AM) -> PreservedAnalyses
 		redirectRustLibcCalls(M);
 		lowerRustMutexes(M);
 		replaceRustMutexSlowPath(M);
+		inlineRustAtomicHelpers(M, AM);
 	}
 
 	if (!prepareForNativeLink(M, entry))

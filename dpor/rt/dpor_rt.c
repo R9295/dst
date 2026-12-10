@@ -22,6 +22,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <errno.h>
+#include <time.h>
 #include <elf.h>
 #include <stdarg.h>
 #include <sys/syscall.h>
@@ -225,9 +227,7 @@ uint64_t __dpor_load(const void *p, uint32_t desc)
 	if (!explored((uintptr_t)p))
 		return mem_get(p, size);
 	return dpor_event(DPOR_DESC(DPOR_OP_LOAD, size, (desc >> 8) & 0xff, 0, 0),
-			  (uint64_t)(uintptr_t)p,
-			  (uint64_t)(uintptr_t)__builtin_return_address(0),
-			  (uint64_t)(uintptr_t)__builtin_frame_address(0));
+			  (uint64_t)(uintptr_t)p, 0, 0);
 }
 
 void __dpor_store(void *p, uint64_t val, uint32_t desc)
@@ -574,8 +574,15 @@ static void dpor_init(void)
 	region_len[2] = DPOR_MAX_THREADS * DPOR_STACK_SIZE;
 	region_lo[3] = ((uintptr_t)__builtin_frame_address(0) & ~4095UL) + 4096 - DPOR_MAIN_STACK;
 	region_len[3] = DPOR_MAIN_STACK;
-	init.num_regions = DPOR_MAX_REGIONS;
-	for (int i = 0; i < DPOR_MAX_REGIONS; i++) {
+	/* Thread-local storage as well: parking_lot parks a thread on a word in its TLS that
+	 * other threads write to wake it */
+	tls_setup();
+	region_lo[4] = (uintptr_t)tls_area;
+	region_len[4] = DPOR_MAX_THREADS * tls_slot_size;
+	region_lo[5] = (uintptr_t)fibers[0].fsbase - tls_image_size;
+	region_len[5] = tls_image_size;
+	init.num_regions = 6;
+	for (int i = 0; i < 6; i++) {
 		init.regions[i].start = region_lo[i];
 		init.regions[i].size = region_len[i];
 	}
@@ -584,7 +591,6 @@ static void dpor_init(void)
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	fibers[0].state = FIBER_STARTED;
-	tls_setup();
 
 	/* Every execution starts here: the host snapshots now and restores before each run */
 	if (dethv_snapshot() != 1)
@@ -712,6 +718,80 @@ static void futex_wait(uint32_t *addr, uint32_t expected)
 		   expected, 0);
 }
 
+/*
+ * Time. Nothing in an exploration takes real time, so a wait with a timeout would never
+ * expire. The clock the program sees is the real one plus an offset; a sleep, or a timed
+ * wait that is not woken, moves the offset forward by the time it would have taken.
+ */
+static int64_t clock_offset_ns;
+
+int __dpor_clock_gettime(clockid_t clk, struct timespec *ts)
+{
+	int r = clock_gettime(clk, ts);
+	int64_t ns;
+
+	if (r != 0 || !dpor_on)
+		return r;
+	ns = (int64_t)ts->tv_sec * 1000000000LL + ts->tv_nsec + clock_offset_ns;
+	ts->tv_sec = ns / 1000000000LL;
+	ts->tv_nsec = ns % 1000000000LL;
+	return 0;
+}
+
+int __dpor_nanosleep(const struct timespec *req, struct timespec *rem)
+{
+	if (!dpor_on)
+		return nanosleep(req, rem);
+	clock_offset_ns += (int64_t)req->tv_sec * 1000000000LL + req->tv_nsec;
+	if (rem)
+		rem->tv_sec = rem->tv_nsec = 0;
+	return 0;
+}
+
+int __dpor_clock_nanosleep(clockid_t clk, int flags, const struct timespec *req, struct timespec *rem)
+{
+	struct timespec now;
+	int64_t ns = (int64_t)req->tv_sec * 1000000000LL + req->tv_nsec;
+
+	if (!dpor_on)
+		return clock_nanosleep(clk, flags, req, rem);
+	if (flags & TIMER_ABSTIME) {
+		__dpor_clock_gettime(clk, &now);
+		ns -= (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
+	}
+	if (ns > 0)
+		clock_offset_ns += ns;
+	if (rem)
+		rem->tv_sec = rem->tv_nsec = 0;
+	return 0;
+}
+
+int __dpor_sched_yield(void) { return 0; }
+
+/* A futex wait with a timeout: either the word has changed already, or the wait expires */
+static long futex_wait_timed(uint32_t *addr, uint32_t expected, const struct timespec *to, int absolute,
+			     int realtime)
+{
+	uint32_t seen = (uint32_t)dpor_event(DPOR_DESC(DPOR_OP_LOAD, 4, DPOR_ORD_SEQ_CST, 0, 0),
+					     (uint64_t)(uintptr_t)addr, 0, 0);
+	int64_t ns = (int64_t)to->tv_sec * 1000000000LL + to->tv_nsec;
+
+	if (seen != expected) {
+		errno = EAGAIN;
+		return -1;
+	}
+	if (absolute) {
+		struct timespec now;
+
+		__dpor_clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
+		ns -= (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
+	}
+	if (ns > 0)
+		clock_offset_ns += ns;
+	errno = ETIMEDOUT;
+	return -1;
+}
+
 long __dpor_syscall(long nr, ...)
 {
 	va_list ap;
@@ -725,8 +805,13 @@ long __dpor_syscall(long nr, ...)
 	if (nr == SYS_futex && dpor_on) {
 		int op = (int)a[1] & 0x7f;
 
-		if (op == 0 /* FUTEX_WAIT */ || op == 9 /* FUTEX_WAIT_BITSET */)
+		if (op == 0 /* FUTEX_WAIT */ || op == 9 /* FUTEX_WAIT_BITSET */) {
+			if (a[3]) /* timeout: relative for WAIT, absolute for WAIT_BITSET */
+				return futex_wait_timed((uint32_t *)a[0], (uint32_t)a[2],
+							(const struct timespec *)a[3], op == 9,
+							((int)a[1] & 256 /* FUTEX_CLOCK_REALTIME */) != 0);
 			futex_wait((uint32_t *)a[0], (uint32_t)a[2]);
+		}
 		return 0;
 	}
 	return syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]);

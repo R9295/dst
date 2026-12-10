@@ -3,6 +3,9 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/CaptureTracking.h>
+#include <llvm/Analysis/LoopInfo.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/IR/IntrinsicsX86.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Demangle/Demangle.h>
 #include <set>
@@ -130,8 +133,7 @@ public:
 
 	void run(Function &F)
 	{
-		if (!rustMode)
-			moveEscapingAllocas(F);
+		moveEscapingAllocas(F);
 
 		SmallVector<Instruction *, 32> work;
 		for (auto &I : instructions(F)) {
@@ -197,10 +199,30 @@ private:
 	 */
 	void moveEscapingAllocas(Function &F)
 	{
+		/* Rust: plain accesses are not explored, so only locals that are accessed
+		 * atomically matter (a lock or parking record living in a stack frame whose
+		 * address is handed to other threads) */
+		SmallPtrSet<const Value *, 8> atomic;
+		if (rustMode)
+			for (auto &I : instructions(F)) {
+				const Value *ptr = nullptr;
+				if (auto *li = dyn_cast<LoadInst>(&I); li && li->isAtomic())
+					ptr = li->getPointerOperand();
+				else if (auto *si = dyn_cast<StoreInst>(&I); si && si->isAtomic())
+					ptr = si->getPointerOperand();
+				else if (auto *rmw = dyn_cast<AtomicRMWInst>(&I))
+					ptr = rmw->getPointerOperand();
+				else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&I))
+					ptr = cx->getPointerOperand();
+				if (ptr)
+					atomic.insert(getUnderlyingObject(ptr));
+			}
+
 		SmallVector<AllocaInst *, 8> escaping;
 		for (auto &I : instructions(F))
 			if (auto *ai = dyn_cast<AllocaInst>(&I))
-				if (PointerMayBeCaptured(ai, /*ReturnCaptures=*/true,
+				if ((!rustMode || atomic.contains(ai)) &&
+				    PointerMayBeCaptured(ai, /*ReturnCaptures=*/true,
 							 /*StoreCaptures=*/true))
 					escaping.push_back(ai);
 
@@ -491,10 +513,122 @@ void redirectRustLibcCalls(Module &M)
 	static const char *const names[] = {"pthread_create", "pthread_join", "pthread_detach",
 					    "malloc",	      "calloc",	      "realloc",
 					    "free",	      "posix_memalign", "aligned_alloc",
-					    "syscall"};
+					    "syscall",	      "clock_gettime", "nanosleep",
+					    "clock_nanosleep"};
 	for (const auto *name : names)
 		if (auto *F = M.getFunction(name); F && F->isDeclaration())
 			F->setName(std::string("__dpor_") + name);
+}
+
+/*
+ * Yielding the processor and the spin-loop hint (the pause instruction) say nothing about
+ * what a program computes, and the explorer decides the schedule anyway. They are removed
+ * so that a loop which only waits is visibly free of side effects.
+ */
+void dropSchedulingHints(Module &M)
+{
+	SmallVector<CallBase *, 32> dead;
+	auto *yield = M.getFunction("sched_yield");
+	for (auto &F : M)
+		for (auto &I : instructions(F)) {
+			auto *cb = dyn_cast<CallBase>(&I);
+			if (!cb || isa<InvokeInst>(cb))
+				continue;
+			if (cb->getIntrinsicID() == Intrinsic::x86_sse2_pause ||
+			    (yield && yield->isDeclaration() && cb->getCalledFunction() == yield))
+				dead.push_back(cb);
+		}
+	for (auto *cb : dead) {
+		if (!cb->getType()->isVoidTy())
+			cb->replaceAllUsesWith(Constant::getNullValue(cb->getType()));
+		cb->eraseFromParent();
+	}
+}
+
+/*
+ * The loop bound (GenMC's -unroll): a thread that goes round a loop more than `bound`
+ * times is stopped there, and the explorer reports how many runs that happened in.
+ * Only loops that issue explored events are bounded - atomic accesses, or calls that may
+ * reach one or a lock, thread or futex operation. Any other loop is ordinary computation
+ * the explorer does not see, and bounding it would only cut it short. Calls through
+ * pointers are not followed.
+ */
+auto issuesEvent(const Instruction &I, const SmallPtrSetImpl<const Function *> &eventFuns) -> bool
+{
+	if (const auto *li = dyn_cast<LoadInst>(&I))
+		return li->isAtomic();
+	if (const auto *si = dyn_cast<StoreInst>(&I))
+		return si->isAtomic();
+	if (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I))
+		return true;
+	if (const auto *cb = dyn_cast<CallBase>(&I))
+		if (const auto *callee = cb->getCalledFunction())
+			return eventFuns.contains(callee);
+	return false;
+}
+
+auto boundRustLoops(Module &M, unsigned bound) -> unsigned
+{
+	SmallPtrSet<const Function *, 32> eventFuns;
+	for (auto &F : M) {
+		auto name = F.getName();
+		if (F.isDeclaration() &&
+		    (name.starts_with("__VERIFIER_") || name == "__dpor_pthread_create" ||
+		     name == "__dpor_pthread_join" || name == "__dpor_syscall" ||
+		     name == "__dpor_futex_mutex_lock"))
+			eventFuns.insert(&F);
+	}
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (auto &F : M) {
+			if (F.isDeclaration() || eventFuns.contains(&F))
+				continue;
+			for (auto &I : instructions(F))
+				if (issuesEvent(I, eventFuns)) {
+					eventFuns.insert(&F);
+					changed = true;
+					break;
+				}
+		}
+	}
+
+	auto &ctx = M.getContext();
+	auto *i32 = Type::getInt32Ty(ctx);
+	auto kill = M.getOrInsertFunction(
+		"__VERIFIER_kill_thread",
+		FunctionType::get(Type::getVoidTy(ctx), {Type::getInt1Ty(ctx)}, false));
+	unsigned bounded = 0;
+	for (auto &F : M) {
+		if (F.isDeclaration() || (F.getName().starts_with("__dpor_") && F.getName() != "__dpor_main"))
+			continue;
+		DominatorTree DT(F);
+		LoopInfo LI(DT);
+		for (auto *L : LI.getLoopsInPreorder()) {
+			auto *header = L->getHeader();
+			if (header->isEHPad())
+				continue;
+			bool events = false;
+			for (auto *bb : L->blocks())
+				for (auto &I : *bb)
+					events |= issuesEvent(I, eventFuns);
+			if (!events)
+				continue;
+			/* As GenMC's LoopUnrollPass: count down from the bound in the header */
+			auto *left = PHINode::Create(i32, 2, "dpor.bound", header->begin());
+			auto at = header->getFirstInsertionPt();
+			auto *dec = BinaryOperator::CreateNSWAdd(left, ConstantInt::getSigned(i32, -1),
+								 "dpor.bound.dec", at);
+			auto *out = new ICmpInst(at, ICmpInst::ICMP_EQ, left, ConstantInt::get(i32, 0),
+						 "dpor.bound.out");
+			CallInst::Create(kill, {out}, "", at);
+			for (auto *pred : predecessors(header))
+				left->addIncoming(L->contains(pred) ? static_cast<Value *>(dec)
+								    : ConstantInt::get(i32, bound),
+						  pred);
+			++bounded;
+		}
+	}
+	return bounded;
 }
 
 /*
@@ -812,34 +946,42 @@ auto DporPass::run(Module &M, ModuleAnalysisManager &AM) -> PreservedAnalyses
 	DporStats local;
 	auto &stats = stats_ ? *stats_ : local;
 
-	Function *entry = nullptr;
-	if (rustMode) {
-		auto tests = discoverRustTests(M);
-		if (tests.empty())
-			report_fatal_error("DporPass: no #[test] functions found in the module");
-		if (!testsOut.empty()) {
-			std::error_code ec;
-			raw_fd_ostream out(testsOut, ec);
-			if (ec)
-				report_fatal_error("DporPass: cannot write the test list");
-			for (const auto &t : tests)
-				out << t.name << "\n";
+	const bool prepare = stage_ != Stage::Instrument, instrument = stage_ != Stage::Prepare;
+
+	if (prepare) {
+		Function *entry = nullptr;
+		if (rustMode) {
+			auto tests = discoverRustTests(M);
+			if (tests.empty())
+				report_fatal_error("DporPass: no #[test] functions found in the module");
+			if (!testsOut.empty()) {
+				std::error_code ec;
+				raw_fd_ostream out(testsOut, ec);
+				if (ec)
+					report_fatal_error("DporPass: cannot write the test list");
+				for (const auto &t : tests)
+					out << t.name << "\n";
+			}
+			entry = buildRustEntry(M, tests);
+			dropSchedulingHints(M);
+			redirectRustLibcCalls(M);
+			lowerRustMutexes(M);
+			replaceRustMutexSlowPath(M);
+			inlineRustAtomicHelpers(M, AM);
 		}
-		entry = buildRustEntry(M, tests);
-		redirectRustLibcCalls(M);
-		lowerRustMutexes(M);
-		replaceRustMutexSlowPath(M);
-		inlineRustAtomicHelpers(M, AM);
+		if (!prepareForNativeLink(M, entry))
+			report_fatal_error("DporPass: the module does not define main()");
+		if (rustMode) {
+			GlobalDCEPass().run(M, AM);
+			if (skipStdInternals)
+				markRustRegions(M);
+		}
 	}
+	if (!instrument)
+		return PreservedAnalyses::none();
 
-	if (!prepareForNativeLink(M, entry))
-		report_fatal_error("DporPass: the module does not define main()");
-	if (rustMode) {
-		GlobalDCEPass().run(M, AM);
-		if (skipStdInternals)
-			markRustRegions(M);
-	}
-
+	if (rustMode && unroll_ >= 0)
+		boundRustLoops(M, static_cast<unsigned>(unroll_));
 	Instrumenter instr(M, stats);
 	for (auto &F : M) {
 		if (F.isDeclaration() || F.hasFnAttribute(Attribute::Naked) ||
@@ -850,6 +992,8 @@ auto DporPass::run(Module &M, ModuleAnalysisManager &AM) -> PreservedAnalyses
 	fixInternalFunctionABI(M);
 	return PreservedAnalyses::none();
 }
+
+auto dporRustMode() -> bool { return rustMode; }
 
 #ifdef DPOR_PASS_PLUGIN
 /* opt -load-pass-plugin=DporPass.so -passes=dpor */

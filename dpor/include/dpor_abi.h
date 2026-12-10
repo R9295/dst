@@ -24,9 +24,9 @@
 #define DPOR_HC_INIT  0x44455480ULL /* DETHV_HC_USER_BASE + 0 */
 #define DPOR_HC_EVENT 0x44455481ULL /* DETHV_HC_USER_BASE + 1 */
 
-#define DPOR_ABI_VERSION 1
+#define DPOR_ABI_VERSION 2
 #define DPOR_MAX_THREADS 32
-#define DPOR_MAX_REGIONS 4
+#define DPOR_MAX_REGIONS 8
 
 /* desc = op | size << 8 | ord << 16 | aux << 24 | aux2 << 32 */
 #define DPOR_DESC(op, size, ord, aux, aux2)                                              \

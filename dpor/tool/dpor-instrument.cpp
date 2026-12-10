@@ -16,6 +16,10 @@
 #include "passes/LLIConfig.hpp"
 #include "passes/LLVMModule.hpp"
 #include "passes/ModuleInfo.hpp"
+#include "passes/Transforms/CallInfoCollectionPass.hpp"
+#include "passes/Transforms/DeclareInternalsPass.hpp"
+#include "passes/Transforms/EscapeCheckerPass.hpp"
+#include "passes/Transforms/SpinAssumePass.hpp"
 
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
@@ -81,19 +85,50 @@ auto main(int argc, char **argv) -> int
 	if (unroll >= 0)
 		conf.unroll = static_cast<unsigned>(unroll);
 
-	ModuleInfo modInfo(*mod);
-	if (!noGenmcPasses)
-		LLVMModule::transformLLVMModule(*mod, modInfo, &conf);
-	if (!dumpTransformed.empty())
-		LLVMModule::printLLVMModule(*mod, dumpTransformed);
-
 	DporStats stats;
-	ModuleAnalysisManager mam;
-	PassBuilder pb;
-	pb.registerModuleAnalyses(mam);
-	ModulePassManager mpm;
-	mpm.addPass(DporPass(&stats));
-	mpm.run(*mod, mam);
+	if (dporRustMode()) {
+		/*
+		 * Rust: GenMC's interpreter-oriented pipeline does not apply, but its spin-loop
+		 * pass does. Prepare the crate, optimise it with LLVM's standard pipeline so
+		 * that loops are in SSA form with their callees inlined, let GenMC turn the
+		 * loops it can prove free of side effects into assumes, then bound the rest
+		 * (--unroll) and insert the hooks.
+		 */
+		LoopAnalysisManager lam;
+		CGSCCAnalysisManager cgam;
+		FunctionAnalysisManager fam;
+		ModuleAnalysisManager mam;
+		mam.registerPass([&] { return CallAnalysis(); });
+		mam.registerPass([&] { return EscapeAnalysis(); });
+		PassBuilder pb;
+		pb.registerModuleAnalyses(mam);
+		pb.registerCGSCCAnalyses(cgam);
+		pb.registerFunctionAnalyses(fam);
+		pb.registerLoopAnalyses(lam);
+		pb.crossRegisterProxies(lam, fam, cgam, mam);
+
+		ModulePassManager mpm;
+		mpm.addPass(DporPass(&stats, DporPass::Stage::Prepare));
+		mpm.addPass(pb.buildPerModuleDefaultPipeline(OptimizationLevel::O1));
+		mpm.addPass(DeclareInternalsPass());
+		if (!noSpinAssume)
+			mpm.addPass(SpinAssumePass(false));
+		mpm.addPass(DporPass(&stats, DporPass::Stage::Instrument, unroll));
+		mpm.run(*mod, mam);
+	} else {
+		ModuleInfo modInfo(*mod);
+		if (!noGenmcPasses)
+			LLVMModule::transformLLVMModule(*mod, modInfo, &conf);
+		if (!dumpTransformed.empty())
+			LLVMModule::printLLVMModule(*mod, dumpTransformed);
+
+		ModuleAnalysisManager mam;
+		PassBuilder pb;
+		pb.registerModuleAnalyses(mam);
+		ModulePassManager mpm;
+		mpm.addPass(DporPass(&stats));
+		mpm.run(*mod, mam);
+	}
 
 	if (verifyModule(*mod, &errs())) {
 		errs() << "dpor-instrument: instrumented module failed verification\n";

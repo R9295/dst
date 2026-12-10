@@ -24,9 +24,23 @@ struct DporStats {
 	std::vector<std::string> unsupported; /* accesses left native although they may be shared */
 };
 
+/* True when the module is a Rust test crate (-dpor-rust) */
+auto dporRustMode() -> bool;
+
 class DporPass : public llvm::PassInfoMixin<DporPass> {
 public:
-	explicit DporPass(DporStats *stats = nullptr) : stats_(stats) {}
+	/*
+	 * A Rust crate is handled in two stages, so that loops can be analysed in between
+	 * on optimised IR (GenMC's spin-loop pass):
+	 *   Prepare     test entry points, libc and Mutex rewriting
+	 *   Instrument  the loop bound, then the hooks
+	 * `unroll` >= 0 bounds every loop that issues explored events to that many
+	 * iterations (Rust only; C uses GenMC's own unroll pass).
+	 */
+	enum class Stage { All, Prepare, Instrument };
+	explicit DporPass(DporStats *stats = nullptr, Stage stage = Stage::All, int unroll = -1)
+		: stats_(stats), stage_(stage), unroll_(unroll)
+	{}
 
 	auto run(llvm::Module &M, llvm::ModuleAnalysisManager &AM) -> llvm::PreservedAnalyses;
 
@@ -34,6 +48,8 @@ public:
 
 private:
 	DporStats *stats_;
+	Stage stage_;
+	int unroll_;
 };
 
 #endif /* DPOR_PASS_H */

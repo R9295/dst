@@ -21,6 +21,7 @@
 #include "genmc/Verification/GenMCDriver.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
@@ -50,7 +51,7 @@ struct Options {
 	bool showOutput = false;
 	bool outcomes = false;
 	bool lockOpt = true;
-	unsigned spinLimit = 2;
+	uint64_t maxEvents = 20000;  /* per run; more means some thread never stops */
 	uint64_t maxRuns = 0;
 	size_t ramMiB = 256;
 	std::string guest;
@@ -106,6 +107,7 @@ public:
 		end_ = End::None;
 		aborted_ = false;
 		eventsThisRun_ = 0;
+		boundHit_ = false;
 		known_.clear();
 	}
 
@@ -115,6 +117,15 @@ public:
 	{
 		if (end_ != End::Blocked || aborted_)
 			return std::nullopt;
+		/* A thread stopped by an assume (GenMC's spin-loop assumes included) or at the
+		 * loop bound may be whom the others wait for; such a run is a pruned branch of
+		 * the exploration, not a deadlock of the program */
+		if (boundHit_)
+			return std::nullopt;
+		for (const auto &t : threads_)
+			if (t.state == Thread::Blocked || (t.state == Thread::Parked && !t.tried))
+				return std::nullopt; /* the latter: GenMC stopped scheduling a thread
+						      * it found to be in a spin loop */
 		for (size_t i = 0; i < threads_.size(); i++) {
 			const auto &t = threads_[i];
 			if (t.state != Thread::Parked || !t.waiting)
@@ -134,6 +145,7 @@ public:
 	[[nodiscard]] auto end() const -> End { return end_; }
 	[[nodiscard]] auto internalError() const -> const std::string & { return internalError_; }
 	[[nodiscard]] auto eventsThisRun() const -> uint64_t { return eventsThisRun_; }
+	[[nodiscard]] auto boundHit() const -> bool { return boundHit_; }
 	[[nodiscard]] auto currentThread() const -> int { return cur_; }
 	[[nodiscard]] auto numThreads() const -> size_t { return threads_.size(); }
 
@@ -154,12 +166,8 @@ private:
 	struct Thread {
 		enum State { Unstarted, Running, Parked, Finished, Blocked } state = Unstarted;
 		uint64_t desc = 0, a = 0, b = 0, c = 0; /* next action, valid while Parked */
-		/* Spin-wait detection: the thread's latest events were `sameLoads` loads of
-		 * lastLoadAddr that all returned lastLoadVal, issued by the same instruction
-		 * (b = its return address) in the same stack frame (c) */
-		uint64_t lastLoadAddr = 0, lastLoadVal = 0, lastLoadSite = 0, lastLoadFrame = 0;
-		unsigned sameLoads = 0;
 		bool waiting = false; /* GenMC parked it at a lock or a waiting read */
+		bool tried = false;   /* its pending action was attempted (and GenMC said retry) */
 	};
 	struct Region {
 		uint64_t start, size;
@@ -272,6 +280,7 @@ private:
 		t.desc = desc;
 		t.a = a;
 		t.b = b;
+		t.tried = false;
 		t.c = c;
 		actions_[cur_].kind = kindOf(op);
 		return decide(stop);
@@ -391,7 +400,7 @@ private:
 
 	/*
 	 * A read that only returns once the location no longer holds `expected` (a futex
-	 * wait, or a spin loop polling a location). With in-place revisiting GenMC parks
+	 * wait). With in-place revisiting GenMC parks
 	 * the thread at the read itself; otherwise the thread is blocked for good and
 	 * GenMC explores the executions in which the read sees another value.
 	 */
@@ -431,10 +440,9 @@ private:
 		auto out = performOp(tid);
 		auto &t = threads_[tid];
 		const auto op = DPOR_DESC_OP(t.desc);
+		t.tried = out == Outcome::Retry;
 		t.waiting = out == Outcome::Retry &&
 			    (op == DPOR_OP_MUTEX_LOCK || op == DPOR_OP_FUTEX_WAIT || op == DPOR_OP_LOAD);
-		if (out == Outcome::Resume && DPOR_DESC_OP(t.desc) != DPOR_OP_LOAD)
-			t.sameLoads = 0;
 		return out;
 	}
 
@@ -446,7 +454,12 @@ private:
 		const EventDeps noDeps{};
 		Outcome out = Outcome::Abort;
 
-		++eventsThisRun_;
+		if (++eventsThisRun_ > opts_.maxEvents)
+			return fail(std::format(
+				"a run issued more than {} events: some thread loops without end in this "
+				"schedule (a spin or polling loop). Bound such loops with --unroll N when "
+				"instrumenting, or raise --max-events",
+				opts_.maxEvents));
 		if (opts_.trace)
 			traceEvent(tid, t, "");
 
@@ -484,28 +497,12 @@ private:
 
 		switch (op) {
 		case DPOR_OP_LOAD: {
-			uint64_t val;
-			const bool sameSite = t.sameLoads && t.lastLoadAddr == t.a && t.lastLoadSite == t.b &&
-					      t.lastLoadFrame == t.c;
-			if (opts_.spinLimit && sameSite && t.sameLoads + 1 >= opts_.spinLimit) {
-				/* The thread keeps polling this location: wait for it to change */
-				auto v = performWaitingRead(tid, *addr, asize, ord, mem, t.lastLoadVal, out);
-				if (!v)
-					return out;
-				val = *v;
-			} else {
-				auto r = driver_->handleRead(nullptr, pos(tid), SVal(mem), ord, *addr,
-							     asize, nullptr, std::nullopt, noDeps);
-				const auto *v = unpack(tid, r, out);
-				if (!v)
-					return out;
-				val = v->get() & maskOf(size);
-			}
-			t.sameLoads = (sameSite && t.lastLoadVal == val) ? t.sameLoads + 1 : 1;
-			t.lastLoadSite = t.b;
-			t.lastLoadFrame = t.c;
-			t.lastLoadAddr = t.a;
-			t.lastLoadVal = val;
+			auto r = driver_->handleRead(nullptr, pos(tid), SVal(mem), ord, *addr, asize,
+						     nullptr, std::nullopt, noDeps);
+			const auto *v = unpack(tid, r, out);
+			if (!v)
+				return out;
+			const uint64_t val = v->get() & maskOf(size);
 			deliver(tid, val);
 			return Outcome::Resume;
 		}
@@ -588,6 +585,7 @@ private:
 			return Outcome::Gone;
 		}
 		case DPOR_OP_THREAD_KILL: {
+			boundHit_ = true; /* the only source of kills is the loop bound */
 			auto r = driver_->handleThreadKill(nullptr, pos(tid));
 			if (!unpack(tid, r, out))
 				return out;
@@ -710,6 +708,7 @@ private:
 	End end_ = End::None;
 	bool aborted_ = false;
 	uint64_t eventsThisRun_ = 0;
+	bool boundHit_ = false; /* a thread was stopped at the loop bound in this run */
 	std::string internalError_;
 	std::unordered_map<uint64_t, uint8_t> known_; /* guest memory bytes as we last saw them */
 };
@@ -726,9 +725,7 @@ void usage(const char *argv0)
 		     "  --show-output             Pass the guest's stdout/stderr through\n"
 		     "  --trace                   Log every event as it is added to the graph\n"
 		     "  --max-runs <N>            Stop after N guest runs\n"
-		     "  --spin-limit <N>          A thread whose same instruction loads the same value from the\n"
-		     "                            same location N times in a row, with nothing else in between,\n"
-		     "                            waits for it to change (default 2, 0 = off)\n"
+		     "  --max-events <N>          Give up when one run issues more than N events (default 20000)\n"
 		     "  --no-lock-opt             Do not annotate lock acquisitions (more blocked runs)\n"
 		     "  --ram <MiB>               Guest RAM (default 256)\n",
 		     argv0);
@@ -766,8 +763,8 @@ auto parseArgs(int argc, char **argv) -> Options
 			o.trace = true;
 		} else if (a == "--no-lock-opt") {
 			o.lockOpt = false;
-		} else if (a == "--spin-limit" && i + 1 < argc) {
-			o.spinLimit = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 0));
+		} else if (a == "--max-events" && i + 1 < argc) {
+			o.maxEvents = std::strtoull(argv[++i], nullptr, 0);
 		} else if (a == "--max-runs" && i + 1 < argc) {
 			o.maxRuns = std::strtoull(argv[++i], nullptr, 0);
 		} else if (a == "--ram" && i + 1 < argc) {
@@ -897,6 +894,7 @@ auto main(int argc, char **argv) -> int
 
 	const auto t0 = std::chrono::steady_clock::now();
 	uint64_t runs = 0, replays = 0, events = 0, maxEvents = 0, dirtyPages = 0, failedRuns = 0;
+	uint64_t boundRuns = 0;
 	size_t maxThreads = 1;
 	std::map<std::string, uint64_t> failures, outcomes;
 	std::string internal;
@@ -939,6 +937,7 @@ auto main(int argc, char **argv) -> int
 			internal = ex.internalError();
 
 		events += ex.eventsThisRun();
+		boundRuns += ex.boundHit();
 		maxEvents = std::max(maxEvents, ex.eventsThisRun());
 		maxThreads = std::max(maxThreads, ex.numThreads());
 
@@ -975,6 +974,10 @@ auto main(int argc, char **argv) -> int
 	std::printf("Number of complete executions explored: %u\n", result.explored);
 	if (result.exploredBlocked)
 		std::printf("Number of blocked executions seen: %u\n", result.exploredBlocked);
+	if (boundRuns)
+		std::printf("Runs stopped at the loop bound: %" PRIu64
+			    " (behaviour beyond the bound was NOT explored)\n",
+			    boundRuns);
 	if (opts.outcomes) {
 		std::printf("Outcomes (stdout of each complete execution):\n");
 		for (const auto &[text, n] : outcomes) {

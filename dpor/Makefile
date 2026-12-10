@@ -42,12 +42,16 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 # ---- GenMC -----------------------------------------------------------------------------
-# GenMC v0.20.0 needs a few one-line fixes to compile against LLVM 23. Applied once to
-# GENMC_SRC; skipped if they are already there.
-GENMC_PATCH := $(abspath patches/genmc-llvm23.patch)
-$(BUILD)/.genmc-patched: $(GENMC_PATCH) | $(BUILD)
-	git -C $(GENMC_SRC) apply --reverse --check $(GENMC_PATCH) 2>/dev/null || \
-		git -C $(GENMC_SRC) apply $(GENMC_PATCH)
+# Patches applied once to GENMC_SRC (skipped if already there):
+#  - genmc-llvm23: a few one-line fixes so that GenMC v0.20.0 compiles against LLVM 23
+#  - genmc-spin-assume-loop-size: the spin-loop pass enumerates all paths through a loop;
+#    skip loops too large for that, which whole Rust programs contain
+GENMC_PATCHES := $(abspath patches/genmc-llvm23.patch patches/genmc-spin-assume-loop-size.patch)
+$(BUILD)/.genmc-patched: $(GENMC_PATCHES) | $(BUILD)
+	for p in $(GENMC_PATCHES); do \
+		git -C $(GENMC_SRC) apply --reverse --check $$p 2>/dev/null || \
+			git -C $(GENMC_SRC) apply $$p || exit 1; \
+	done
 	touch $@
 
 $(GENMC_ON)/.built: $(BUILD)/.genmc-patched | $(BUILD)

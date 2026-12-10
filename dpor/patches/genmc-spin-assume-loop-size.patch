@@ -1,0 +1,18 @@
+diff --git a/passes/passes/Transforms/SpinAssumePass.cpp b/passes/passes/Transforms/SpinAssumePass.cpp
+index 814ae99..01d8af3 100644
+--- a/passes/passes/Transforms/SpinAssumePass.cpp
++++ b/passes/passes/Transforms/SpinAssumePass.cpp
+@@ -640,6 +640,13 @@ static auto checkLoop(Loop *l, ModuleAnalysisManager &MAM, bool markStarts) -> b
+ {
+ 	auto *header = l->getHeader();
+ 
++	/* The checks below enumerate every path from a latch back to the header, which is
++	 * exponential in the size of the loop. A spin loop is small; a large loop is left
++	 * alone (it stays an ordinary loop) */
++	static constexpr unsigned maxSpinLoopBlocks = 16;
++	if (l->getNumBlocks() > maxSpinLoopBlocks)
++		return false;
++
+ 	if (!isBlockPHIClean(header) && !areBlockPHIsRelatedToLoopCASs(header, l))
+ 		return false;
+ 

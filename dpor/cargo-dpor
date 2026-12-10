@@ -10,6 +10,10 @@
 #   --keep-going               explore all interleavings even after a failing one
 #   --skip-std-internals       do not explore the standard library's own thread bookkeeping
 #                              (much faster; assumes that bookkeeping is correct)
+#   --unroll <N>               stop a thread that goes round a loop of explored operations
+#                              more than N times (as genmc -unroll; default: no bound).
+#                              Runs cut this way are counted and reported
+#   --disable-spin-assume      do not turn side-effect-free spin loops into assumes
 #   --verbose                  show the explorer's full report for every test
 set -euo pipefail
 
@@ -27,6 +31,8 @@ while [ $# -gt 0 ]; do
 	--model) model="$2"; shift 2 ;;
 	--keep-going) keep=(--keep-going); shift ;;
 	--skip-std-internals) passflags+=(-dpor-skip-std-internals); shift ;;
+	--unroll) passflags+=("--unroll=$2"); shift 2 ;;
+	--disable-spin-assume) passflags+=(--disable-spin-assume); shift ;;
 	--verbose) verbose=1; shift ;;
 	--) shift; filter="${1:-}"; break ;;
 	*) cargo_args+=("$1"); shift ;;
@@ -50,26 +56,23 @@ flags=(
 target_dir="$(pwd)/target/dpor"
 work="$target_dir/dpor-work"
 rm -rf "$work"; mkdir -p "$work"
-stamp="$work/.stamp"; touch "$stamp"; sleep 0.01
-
 echo "==> Building test bitcode ($toolchain)"
 RUSTFLAGS="${flags[*]}" rustup run "$toolchain" cargo test --no-run \
-	--target x86_64-unknown-linux-gnu --target-dir "$target_dir" "${cargo_args[@]}"
+	--target x86_64-unknown-linux-gnu --target-dir "$target_dir" "${cargo_args[@]}" 2>&1 |
+	tee "$work/cargo.log"
 
-mapfile -t bcs < <(find "$target_dir" -name '*.bc' ! -name '*.pre-lto.bc' ! -path '*/incremental/*' \
-	-size +100k -newer "$stamp" 2>/dev/null | sort)
-[ ${#bcs[@]} -gt 0 ] || mapfile -t bcs < <(find "$target_dir" -name '*.bc' ! -name '*.pre-lto.bc' \
-	! -path '*/incremental/*' -size +100k | sort)
+# cargo names each test executable it built; its bitcode sits next to it
+mapfile -t bcs < <(sed -n 's/^ *Executable .*(\(.*\))$/\1.bc/p' "$work/cargo.log")
 
 pass=0; fail=0; n=0
 for bc in "${bcs[@]}"; do
-	"$bindir/llvm-nm" "$bc" 2>/dev/null | grep ' T main$' >/dev/null || continue
+	[ -f "$bc" ] || { echo "cargo-dpor: no bitcode at $bc" >&2; continue; }
 	n=$((n + 1)); stem="$work/bin$n"
 	echo "==> Instrumenting $(basename "$bc")"
-	"$bindir/opt" -load-pass-plugin="$build/DporPass.so" -passes=dpor -dpor-rust "${passflags[@]}" \
-		-dpor-tests-out="$stem.tests" -o "$stem.inst.bc" "$bc"
-	"$bindir/clang" -O1 -Wno-override-module -c -o "$stem.o" "$stem.inst.bc"
-	"$cc" -static -o "$stem.elf" "$stem.o" "$build/dpor_rt.o" 2>"$stem.link.err" ||
+	"$build/dpor-instrument" --quiet -dpor-rust "${passflags[@]}" \
+		-dpor-tests-out="$stem.tests" -o "$stem.inst.ll" "$bc"
+	"$bindir/clang" -O1 -Wno-override-module -c -o "$stem.o" "$stem.inst.ll"
+	"$cc" -static -o "$stem.elf" "$stem.o" "$build/dpor_rt.o" -lm 2>"$stem.link.err" ||
 		{ cat "$stem.link.err" >&2; exit 1; }
 
 	while IFS= read -r test; do
@@ -80,8 +83,13 @@ for bc in "${bcs[@]}"; do
 			"$stem.elf" "$test" >"$log" 2>&1 || rc=$?
 		execs=$(grep -o 'complete executions explored: [0-9]*' "$log" | grep -o '[0-9]*$' || true)
 		blocked=$(grep -o 'blocked executions seen: [0-9]*' "$log" | grep -o '[0-9]*$' || true)
-		summary="${execs:-?} executions${blocked:+, $blocked blocked}"
-		if [ "$rc" = 0 ]; then
+		bounded=$(grep -o 'stopped at the loop bound: [0-9]*' "$log" | grep -o '[0-9]*$' || true)
+		summary="${execs:-?} executions${blocked:+, $blocked blocked}${bounded:+, $bounded cut at the loop bound}"
+		if [ "$rc" = 0 ] && [ "${execs:-0}" = 0 ]; then
+			# every run was cut short (assume or loop bound): nothing was verified
+			echo "test $test ... FAILED ($summary) no execution ran to completion"
+			fail=$((fail + 1)); echo "    log: $log"
+		elif [ "$rc" = 0 ]; then
 			echo "test $test ... ok ($summary)"; pass=$((pass + 1))
 		else
 			why=$(grep -m1 -E '^\*\*\* |fatal' "$log" || true)

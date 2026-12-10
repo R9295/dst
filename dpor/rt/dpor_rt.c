@@ -247,6 +247,11 @@ void __dpor_store(void *p, uint64_t val, uint32_t desc)
  * code it recognises; a lock or unlock it missed still reaches the hooks below as a
  * compare-and-swap 0 -> 1 or an exchange with 0, and is routed to the same mutex
  * operations so that one lock is never modelled in two different ways.
+ *
+ * KNOWN GAP: a word only enters this table once a site the pass did rewrite locks it. If
+ * the very first lock of a mutex goes through an unrecognised site, that mutex is
+ * modelled as plain atomics until a recognised site touches it, and from then on as a
+ * lock. Not observed so far; the pass prints the sites it could not rewrite.
  */
 #define DPOR_MAX_LOCKS 1024
 static uintptr_t lock_words[DPOR_MAX_LOCKS];

@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# cargo-dpor: explore every thread interleaving of a crate's #[test] functions in DetHV.
+#
+#   cd my-crate && /path/to/dpor/cargo-dpor [options] [cargo test build args...] [-- FILTER]
+#
+# Each test is one exploration; a test fails if any interleaving panics or deadlocks.
+#
+# Options (before any cargo arguments):
+#   --model <sc|tso|ra|rc11>   memory model (default: sc)
+#   --keep-going               explore all interleavings even after a failing one
+#   --skip-std-internals       do not explore the standard library's own thread bookkeeping
+#                              (much faster; assumes that bookkeeping is correct)
+#   --verbose                  show the explorer's full report for every test
+set -euo pipefail
+
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+build="${DPOR_BUILD:-$here/build}"
+toolchain="${DPOR_RUST_TOOLCHAIN:-nightly-2026-10-27}"
+llvm_config="${LLVM_CONFIG:-llvm-config-23}"
+bindir="$("$llvm_config" --bindir)"
+cc="${CC:-gcc}"
+
+model=sc; keep=(); verbose=0; filter=""; passflags=()
+cargo_args=()
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--model) model="$2"; shift 2 ;;
+	--keep-going) keep=(--keep-going); shift ;;
+	--skip-std-internals) passflags+=(-dpor-skip-std-internals); shift ;;
+	--verbose) verbose=1; shift ;;
+	--) shift; filter="${1:-}"; break ;;
+	*) cargo_args+=("$1"); shift ;;
+	esac
+done
+for f in "$build/DporPass.so" "$build/dpor_rt.o" "$build/dethv-dpor"; do
+	[ -e "$f" ] || { echo "cargo-dpor: $f is missing; run 'make' in $here first" >&2; exit 2; }
+done
+
+# Whole-program bitcode: the crate, its dependencies and the standard library in one
+# module, unoptimised apart from a few clean-ups (the flag set rustmc uses).
+flags=(
+	--emit=llvm-bc -Zdylib-lto -Zpanic_abort_tests -Cpanic=abort -Ccodegen-units=1
+	-Cembed-bitcode=yes -Coverflow-checks=off
+	-Ctarget-feature=-avx,-avx2,-sse3,-ssse3,-sse4.1,-sse4.2
+	-Cno-vectorize-slp -Cno-vectorize-loops -Cprefer-dynamic=no -Clto=fat -Copt-level=3
+	-Cdebuginfo=1 -Cno-prepopulate-passes -Cpasses=ipsccp -Cpasses=globalopt
+	-Cpasses=reassociate -Cpasses=argpromotion -Cpasses=lower-constant-intrinsics
+	-Cpasses=memcpyopt -Zmir-opt-level=0
+)
+target_dir="$(pwd)/target/dpor"
+work="$target_dir/dpor-work"
+rm -rf "$work"; mkdir -p "$work"
+stamp="$work/.stamp"; touch "$stamp"; sleep 0.01
+
+echo "==> Building test bitcode ($toolchain)"
+RUSTFLAGS="${flags[*]}" rustup run "$toolchain" cargo test --no-run \
+	--target x86_64-unknown-linux-gnu --target-dir "$target_dir" "${cargo_args[@]}"
+
+mapfile -t bcs < <(find "$target_dir" -name '*.bc' ! -name '*.pre-lto.bc' ! -path '*/incremental/*' \
+	-size +100k -newer "$stamp" 2>/dev/null | sort)
+[ ${#bcs[@]} -gt 0 ] || mapfile -t bcs < <(find "$target_dir" -name '*.bc' ! -name '*.pre-lto.bc' \
+	! -path '*/incremental/*' -size +100k | sort)
+
+pass=0; fail=0; n=0
+for bc in "${bcs[@]}"; do
+	"$bindir/llvm-nm" "$bc" 2>/dev/null | grep ' T main$' >/dev/null || continue
+	n=$((n + 1)); stem="$work/bin$n"
+	echo "==> Instrumenting $(basename "$bc")"
+	"$bindir/opt" -load-pass-plugin="$build/DporPass.so" -passes=dpor -dpor-rust "${passflags[@]}" \
+		-dpor-tests-out="$stem.tests" -o "$stem.inst.bc" "$bc"
+	"$bindir/clang" -O1 -Wno-override-module -c -o "$stem.o" "$stem.inst.bc"
+	"$cc" -static -o "$stem.elf" "$stem.o" "$build/dpor_rt.o" 2>"$stem.link.err" ||
+		{ cat "$stem.link.err" >&2; exit 1; }
+
+	while IFS= read -r test; do
+		[ -z "$filter" ] || [[ "$test" == *"$filter"* ]] || continue
+		log="$stem.$(echo "$test" | tr -c 'A-Za-z0-9_\n' '_').log"
+		rc=0
+		timeout "${DPOR_TEST_TIMEOUT:-600}" "$build/dethv-dpor" --model "$model" "${keep[@]}" \
+			"$stem.elf" "$test" >"$log" 2>&1 || rc=$?
+		execs=$(grep -o 'complete executions explored: [0-9]*' "$log" | grep -o '[0-9]*$' || true)
+		blocked=$(grep -o 'blocked executions seen: [0-9]*' "$log" | grep -o '[0-9]*$' || true)
+		summary="${execs:-?} executions${blocked:+, $blocked blocked}"
+		if [ "$rc" = 0 ]; then
+			echo "test $test ... ok ($summary)"; pass=$((pass + 1))
+		else
+			why=$(grep -m1 -E '^\*\*\* |fatal' "$log" || true)
+			[ "$rc" = 124 ] && why="timed out"
+			echo "test $test ... FAILED ($summary) ${why}"; fail=$((fail + 1))
+			grep -m3 -E 'panicked at|failure seen' -A1 "$log" | sed 's/^/    /' || true
+			echo "    log: $log"
+		fi
+		[ "$verbose" = 0 ] || sed 's/^/    | /' "$log"
+	done <"$stem.tests"
+done
+[ "$n" -gt 0 ] || { echo "cargo-dpor: no test binaries found under $target_dir" >&2; exit 2; }
+echo
+echo "test result: $([ "$fail" = 0 ] && echo ok || echo FAILED). $pass passed; $fail failed"
+[ "$fail" = 0 ]

@@ -35,6 +35,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -59,7 +60,8 @@ const char *const opNames[DPOR_OP_LAST] = {
 	"none",	      "load",	       "store",	       "rmw",	      "cas",
 	"create",     "join",	       "finish",       "kill",	      "assume-fail",
 	"loop-begin", "spin-start",    "fai-spin-end", "lock-spin-end", "mutex-init",
-	"lock",	      "trylock",       "unlock",       "mutex-destroy", "error"};
+	"lock",	      "trylock",       "unlock",       "mutex-destroy", "error",
+	"futex-wait"};
 
 [[noreturn]] void fatal(const std::string &msg)
 {
@@ -103,6 +105,7 @@ public:
 		end_ = End::None;
 		aborted_ = false;
 		eventsThisRun_ = 0;
+		known_.clear();
 	}
 
 	[[nodiscard]] auto initialised() const -> bool { return inited_; }
@@ -195,6 +198,7 @@ private:
 		case DPOR_OP_CAS:
 		case DPOR_OP_MUTEX_LOCK:
 		case DPOR_OP_MUTEX_TRYLOCK:
+		case DPOR_OP_FUTEX_WAIT:
 			return ActionKind::Load;
 		default:
 			return ActionKind::NonLoad;
@@ -315,6 +319,20 @@ private:
 		return nullptr;
 	}
 
+	void remember(uint64_t addr, unsigned size, uint64_t val)
+	{
+		for (unsigned i = 0; i < size; i++)
+			known_[addr + i] = (val >> (8 * i)) & 0xff;
+	}
+
+	/* Explored stores also land in guest memory, for the uninstrumented code that reads it */
+	void store(uint64_t addr, unsigned size, uint64_t val)
+	{
+		if (dethv_write_virt(vm_, addr, &val, size) != 0)
+			fail("cannot write guest memory");
+		remember(addr, size, val);
+	}
+
 	void deliver(int tid, uint64_t r, uint64_t r2 = 0)
 	{
 		struct dpor_slot slot = {r, r2};
@@ -360,13 +378,29 @@ private:
 		std::optional<SAddr> addr;
 		uint64_t mem = 0;
 		const bool isMemOp = op == DPOR_OP_LOAD || op == DPOR_OP_STORE || op == DPOR_OP_RMW ||
-				     op == DPOR_OP_CAS || (op >= DPOR_OP_MUTEX_INIT && op <= DPOR_OP_MUTEX_DESTROY);
+				     op == DPOR_OP_CAS || op == DPOR_OP_FUTEX_WAIT ||
+				     (op >= DPOR_OP_MUTEX_INIT && op <= DPOR_OP_MUTEX_DESTROY);
 		if (isMemOp) {
 			if (size != 1 && size != 2 && size != 4 && size != 8)
 				return fail(std::format("unsupported access size {}", size));
 			addr = toSAddr(t.a, size);
 			if (!addr || !readGuest(t.a, size, &mem))
 				return fail(std::format("access outside the explored memory: 0x{:x}", t.a));
+
+			/* Uninstrumented code (a plain store, memcpy, libc) may have written this
+			 * location since we last saw it. GenMC learns of that as a non-atomic
+			 * store by this thread, whose value is whatever memory holds now. */
+			bool changed = false;
+			for (unsigned i = 0; i < size; i++) {
+				auto it = known_.find(t.a + i);
+				changed |= it != known_.end() && it->second != ((mem >> (8 * i)) & 0xff);
+			}
+			if (changed) {
+				auto r = driver_->handleNAStore(nullptr, pos(tid), *addr, ASize(size), noDeps);
+				if (!unpack(tid, r, out))
+					return out;
+			}
+			remember(t.a, size, mem);
 		}
 		const auto asize = ASize(size);
 		const auto ord = ordOf(t.desc);
@@ -384,7 +418,10 @@ private:
 		case DPOR_OP_STORE: {
 			auto r = driver_->handleWrite(nullptr, pos(tid), SVal(mem), ord, *addr, asize,
 						      SVal(t.b), WriteAttr::None, noDeps);
-			return unpack(tid, r, out) ? Outcome::Resume : out;
+			if (!unpack(tid, r, out))
+				return out;
+			store(t.a, size, t.b);
+			return Outcome::Resume;
 		}
 		case DPOR_OP_RMW: {
 			const auto binop = static_cast<RMWBinOp>(DPOR_DESC_AUX(t.desc));
@@ -395,11 +432,12 @@ private:
 			if (!v)
 				return out;
 			const auto old = *v;
+			const auto newVal = executeRMWBinOp(old, SVal(t.b), asize, binop);
 			auto w = driver_->handleFaiWrite(nullptr, pos(tid), SVal(mem), ord, *addr, asize,
-							 executeRMWBinOp(old, SVal(t.b), asize, binop),
-							 WriteAttr::None, noDeps);
+							 newVal, WriteAttr::None, noDeps);
 			if (!unpack(tid, w, out))
 				return Outcome::Abort;
+			store(t.a, size, newVal.get());
 			deliver(tid, old.get() & maskOf(size));
 			return Outcome::Resume;
 		}
@@ -407,7 +445,9 @@ private:
 			const auto failOrd = DPOR_DESC_AUX(t.desc) == DPOR_ORD_PLAIN
 						     ? MemOrdering::Relaxed
 						     : static_cast<MemOrdering>(DPOR_DESC_AUX(t.desc));
-			const bool weak = DPOR_DESC_AUX2(t.desc) != 0;
+			/* A weak compare-and-swap is explored as a strong one: a spurious failure
+			 * only ever makes the program retry */
+			const bool weak = false;
 			auto r = driver_->handleCasRead(nullptr, pos(tid), SVal(mem), ord, failOrd, *addr,
 							asize, SVal(t.b), SVal(t.c), WriteAttr::None, weak,
 							nullptr, std::nullopt, noDeps, noDeps);
@@ -420,6 +460,7 @@ private:
 								 asize, SVal(t.c), WriteAttr::None, noDeps);
 				if (!unpack(tid, w, out))
 					return Outcome::Abort;
+				store(t.a, size, t.c);
 			}
 			deliver(tid, res.val.get() & maskOf(size), res.success ? 1 : 0);
 			return Outcome::Resume;
@@ -511,6 +552,7 @@ private:
 			auto w = driver_->handleLockCasWrite(nullptr, pos(tid), *addr, asize, noDeps);
 			if (!unpack(tid, w, out))
 				return Outcome::Abort;
+			store(t.a, size, 1);
 			deliver(tid, 0);
 			return Outcome::Resume;
 		}
@@ -526,6 +568,7 @@ private:
 									noDeps);
 				if (!unpack(tid, w, out))
 					return Outcome::Abort;
+				store(t.a, size, 1);
 			}
 			deliver(tid, acquired ? 0 : 1);
 			return Outcome::Resume;
@@ -536,6 +579,35 @@ private:
 							    WriteAttr::None, noDeps);
 			if (!unpack(tid, r, out))
 				return out;
+			store(t.a, size, 0);
+			deliver(tid, 0);
+			return Outcome::Resume;
+		}
+		case DPOR_OP_FUTEX_WAIT: {
+			/* Continue once the word no longer holds the expected value. With
+			 * in-place revisiting GenMC parks the thread at the read itself. */
+			std::optional<Annotation> annot;
+			if (opts_.lockOpt)
+				annot = Annotation{
+					AssumeType::User,
+					Annotation::ExprVP(
+						NeExpr<ModuleVarID>::create(
+							RegisterExpr<ModuleVarID>::create(asize.getBits(), 1U),
+							ConcreteExpr<ModuleVarID>::create(asize.getBits(),
+											  SVal(t.b)))
+							.release())};
+			auto r = driver_->handleRead(nullptr, pos(tid), SVal(mem), ord, *addr, asize,
+						     nullptr, annot, noDeps);
+			const auto *v = unpack(tid, r, out);
+			if (!v)
+				return out;
+			if ((v->get() & maskOf(size)) == (t.b & maskOf(size))) {
+				auto b = driver_->handleAssume(nullptr, pos(tid), AssumeType::User);
+				if (!unpack(tid, b, out))
+					return out;
+				t.state = Thread::Blocked;
+				return Outcome::Gone;
+			}
 			deliver(tid, 0);
 			return Outcome::Resume;
 		}
@@ -567,6 +639,7 @@ private:
 	bool aborted_ = false;
 	uint64_t eventsThisRun_ = 0;
 	std::string internalError_;
+	std::unordered_map<uint64_t, uint8_t> known_; /* guest memory bytes as we last saw them */
 };
 
 void usage(const char *argv0)

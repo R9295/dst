@@ -60,6 +60,7 @@ enum dpor_op {
 	DPOR_OP_MUTEX_UNLOCK,  /* a = mutex                                                     */
 	DPOR_OP_MUTEX_DESTROY, /* a = mutex                                                     */
 	DPOR_OP_ERROR,	       /* a = message, b = length               (does not return)       */
+	DPOR_OP_FUTEX_WAIT, /* a = addr, b = expected: returns once *addr != expected */
 	DPOR_OP_LAST
 };
 

@@ -4,6 +4,8 @@
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/CaptureTracking.h>
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/Demangle/Demangle.h>
+#include <set>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
@@ -16,11 +18,31 @@
 #else
 #include <llvm/Passes/PassPlugin.h>
 #endif
+#include <llvm/Support/CommandLine.h>
+#include <llvm/Support/FileSystem.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Transforms/IPO/GlobalDCE.h>
 
 using namespace llvm;
 
 namespace {
+
+/*
+ * Rust mode. The module is a `cargo test` crate linked with the Rust standard library.
+ *  - only atomic accesses are explored: Rust code cannot share plain memory between
+ *    threads without a data race, which is undefined behaviour anyway
+ *  - each #[test] function becomes an entry the runtime can select by name
+ *  - the libc calls the standard library builds threads, locks and the heap on are
+ *    redirected to the runtime
+ */
+cl::opt<bool> rustMode("dpor-rust", cl::desc("Instrument a Rust test crate"), cl::init(false));
+cl::opt<bool> skipStdInternals(
+	"dpor-skip-std-internals",
+	cl::desc("Rust: do not explore the standard library's own thread bookkeeping"),
+	cl::init(false));
+cl::opt<std::string> testsOut("dpor-tests-out",
+			      cl::desc("Write the names of the discovered Rust tests to this file"),
+			      cl::value_desc("file"));
 
 /* Keep in sync with dpor_abi.h (GenMC's MemOrdering / RMWBinOp numbering) */
 auto ordCode(AtomicOrdering ord) -> unsigned
@@ -107,13 +129,18 @@ public:
 
 	void run(Function &F)
 	{
-		moveEscapingAllocas(F);
+		if (!rustMode)
+			moveEscapingAllocas(F);
 
 		SmallVector<Instruction *, 32> work;
-		for (auto &I : instructions(F))
+		for (auto &I : instructions(F)) {
+			if (rustMode && ((isa<LoadInst>(I) && !cast<LoadInst>(I).isAtomic()) ||
+					 (isa<StoreInst>(I) && !cast<StoreInst>(I).isAtomic())))
+				continue; /* plain accesses run natively */
 			if (isa<LoadInst>(I) || isa<StoreInst>(I) || isa<AtomicRMWInst>(I) ||
 			    isa<AtomicCmpXchgInst>(I))
 				work.push_back(&I);
+		}
 		for (auto *I : work)
 			rewrite(*I);
 	}
@@ -334,9 +361,10 @@ void fixInternalFunctionABI(Module &M)
  * `main`); everything else is made internal so that the stand-ins GenMC's headers and
  * passes define (errno, fprintf, ...) cannot collide with the real libc at link time.
  */
-auto prepareForNativeLink(Module &M) -> bool
+auto prepareForNativeLink(Module &M, Function *entry) -> bool
 {
-	auto *entry = M.getFunction("main");
+	if (!entry)
+		entry = M.getFunction("main");
 	if (!entry || entry->isDeclaration())
 		return false;
 	entry->setName("__dpor_main");
@@ -366,15 +394,420 @@ auto prepareForNativeLink(Module &M) -> bool
 	return true;
 }
 
+/* ---- Rust ---------------------------------------------------------------------------- */
+
+struct RustTest {
+	std::string name;
+	Constant *nameData;
+	Function *fn;
+};
+
+/*
+ * libtest describes each #[test] with a constant TestDescAndFn: among its fields are a
+ * pointer to the test's name (followed by its length) and a pointer to a function that
+ * runs the test and writes its Result through an sret pointer.
+ */
+auto discoverRustTests(Module &M) -> std::vector<RustTest>
+{
+	std::vector<RustTest> tests;
+	for (auto &G : M.globals()) {
+		if (!G.hasInitializer() || !G.isConstant())
+			continue;
+		auto *st = dyn_cast<ConstantStruct>(G.getInitializer());
+		if (!st)
+			continue;
+		Function *fn = nullptr;
+		GlobalVariable *nameVar = nullptr;
+		uint64_t nameLen = 0;
+		for (unsigned i = 0; i < st->getNumOperands(); ++i) {
+			auto *op = st->getOperand(i)->stripPointerCasts();
+			if (auto *f = dyn_cast<Function>(op)) {
+				if (!fn && !f->isDeclaration() && f->arg_size() == 1 &&
+				    f->hasParamAttribute(0, Attribute::StructRet) &&
+				    f->getReturnType()->isVoidTy())
+					fn = f;
+				continue;
+			}
+			auto *gv = dyn_cast<GlobalVariable>(op);
+			if (nameVar || !gv || !gv->hasInitializer() || i + 1 >= st->getNumOperands())
+				continue;
+			auto *bytes = dyn_cast<ConstantDataArray>(gv->getInitializer());
+			auto *len = dyn_cast<ConstantDataArray>(st->getOperand(i + 1));
+			if (!bytes || !bytes->getElementType()->isIntegerTy(8) || !len ||
+			    !len->getElementType()->isIntegerTy(8) || len->getNumElements() != 8)
+				continue;
+			uint64_t n = 0;
+			for (unsigned b = 0; b < 8; ++b)
+				n |= len->getElementAsInteger(b) << (8 * b);
+			if (n == 0 || n > bytes->getNumElements())
+				continue;
+			nameVar = gv;
+			nameLen = n;
+		}
+		if (!fn || !nameVar)
+			continue;
+		auto raw = cast<ConstantDataArray>(nameVar->getInitializer())->getRawDataValues();
+		tests.push_back({raw.substr(0, nameLen).str(), nameVar, fn});
+	}
+	std::sort(tests.begin(), tests.end(),
+		  [](const RustTest &a, const RustTest &b) { return a.name < b.name; });
+	return tests;
+}
+
+/* int __dpor_main(argc, argv, envp) { return __dpor_run_rust_test(argc, argv, tests, n); } */
+auto buildRustEntry(Module &M, const std::vector<RustTest> &tests) -> Function *
+{
+	auto &ctx = M.getContext();
+	auto *ptr = PointerType::getUnqual(ctx);
+	auto *i32 = Type::getInt32Ty(ctx);
+	auto *i64 = Type::getInt64Ty(ctx);
+
+	auto *entryTy = StructType::get(ctx, {ptr, i64, ptr});
+	std::vector<Constant *> rows;
+	for (const auto &t : tests)
+		rows.push_back(ConstantStruct::get(
+			entryTy, {t.nameData, ConstantInt::get(i64, t.name.size()), t.fn}));
+	auto *tableTy = ArrayType::get(entryTy, rows.size());
+	auto *table = new GlobalVariable(M, tableTy, true, GlobalValue::InternalLinkage,
+					 ConstantArray::get(tableTy, rows), "__dpor_rust_tests");
+
+	if (auto *old = M.getFunction("main"))
+		old->setName("__dpor_rust_harness_main"); /* libtest's own driver: unused */
+
+	auto *fn = Function::Create(FunctionType::get(i32, {i32, ptr, ptr}, false),
+				    GlobalValue::ExternalLinkage, "main", M);
+	auto run = M.getOrInsertFunction("__dpor_run_rust_test",
+					 FunctionType::get(i32, {i32, ptr, ptr, i64}, false));
+	IRBuilder<> B(BasicBlock::Create(ctx, "entry", fn));
+	B.CreateRet(B.CreateCall(run, {fn->getArg(0), fn->getArg(1), table,
+				       ConstantInt::get(i64, rows.size())}));
+	return fn;
+}
+
+/* The standard library reaches the OS through these; the runtime provides stand-ins */
+void redirectRustLibcCalls(Module &M)
+{
+	static const char *const names[] = {"pthread_create", "pthread_join", "pthread_detach",
+					    "malloc",	      "calloc",	      "realloc",
+					    "free",	      "posix_memalign", "aligned_alloc",
+					    "syscall"};
+	for (const auto *name : names)
+		if (auto *F = M.getFunction(name); F && F->isDeclaration())
+			F->setName(std::string("__dpor_") + name);
+}
+
+/*
+ * std's futex Mutex spins a hundred times on the lock word before sleeping, which would
+ * be a hundred explored loads per contended lock. Its slow path becomes one runtime call
+ * that waits for the lock to be free.
+ */
+auto replaceRustMutexSlowPath(Module &M) -> unsigned
+{
+	unsigned replaced = 0;
+	auto hook = M.getOrInsertFunction(
+		"__dpor_futex_mutex_lock",
+		FunctionType::get(Type::getVoidTy(M.getContext()),
+				  {PointerType::getUnqual(M.getContext())}, false));
+	for (auto &F : M) {
+		auto name = F.getName();
+		if (F.isDeclaration() || !name.contains("5futex") || !name.contains("5Mutex") ||
+		    !name.contains("14lock_contended"))
+			continue;
+		if (F.arg_size() != 1 || !F.getArg(0)->getType()->isPointerTy() ||
+		    !F.getReturnType()->isVoidTy()) {
+			errs() << "DporPass: warning: unexpected signature of " << name << "\n";
+			continue;
+		}
+		F.deleteBody();
+		F.setLinkage(GlobalValue::InternalLinkage);
+		IRBuilder<> B(BasicBlock::Create(M.getContext(), "entry", &F));
+		B.CreateCall(hook, {F.getArg(0)});
+		B.CreateRetVoid();
+		++replaced;
+	}
+	return replaced;
+}
+
+/*
+ * std::sync::Mutex as a lock GenMC knows about. The futex mutex is inlined wherever it is
+ * used, as
+ *     lock:    if atomic_compare_exchange(m, 0, 1).is_err() { m.lock_contended() }
+ *     unlock:  if atomic_swap(m, 0) == 2 { m.wake() }
+ * Each such site is rewritten to the runtime's mutex operations; the slow paths become
+ * dead code. Sites that do not have this shape keep the compare-and-swap model
+ * (replaceRustMutexSlowPath).
+ */
+void lowerRustMutexes(Module &M)
+{
+	auto &ctx = M.getContext();
+	auto *i32 = Type::getInt32Ty(ctx);
+	auto *ptr = PointerType::getUnqual(ctx);
+	auto *hookTy = FunctionType::get(i32, {ptr}, false);
+	auto lockFn = M.getOrInsertFunction("__VERIFIER_mutex_lock", hookTy);
+	auto trylockFn = M.getOrInsertFunction("__VERIFIER_mutex_trylock", hookTy);
+	auto unlockFn = M.getOrInsertFunction("__VERIFIER_mutex_unlock", hookTy);
+
+	auto isFutexMutexFn = [](const Function *F, StringRef method) {
+		return F && F->getName().contains("5futex") && F->getName().contains("5Mutex") &&
+		       F->getName().contains(method);
+	};
+	auto calleeStartsWith = [](const CallInst *ci, StringRef prefix) {
+		auto *F = ci->getCalledFunction();
+		return F && StringRef(llvm::demangle(F->getName().str())).starts_with(prefix);
+	};
+	auto isConst = [](const Value *v, uint64_t c) {
+		auto *ci = dyn_cast<ConstantInt>(v);
+		return ci && ci->getZExtValue() == c;
+	};
+	auto samePtr = [&](Value *a, Value *b) {
+		const auto &DL = M.getDataLayout();
+		APInt offA(64, 0), offB(64, 0);
+		auto *baseA = a->stripAndAccumulateConstantOffsets(DL, offA, true);
+		auto *baseB = b->stripAndAccumulateConstantOffsets(DL, offB, true);
+		return baseA == baseB && offA == offB;
+	};
+
+	unsigned locks = 0, unlocks = 0, trylocks = 0, missed = 0;
+	std::set<std::string> missedIn;
+	for (auto &F : M) {
+		if (F.isDeclaration())
+			continue;
+		SmallVector<CallInst *, 4> contended, wakes;
+		SmallVector<Instruction *, 4> cases, swaps; /* helper calls or bare instructions */
+		for (auto &I : instructions(F)) {
+			if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&I)) {
+				if (cx->getCompareOperand()->getType()->isIntegerTy(32) &&
+				    isConst(cx->getCompareOperand(), 0) && isConst(cx->getNewValOperand(), 1))
+					cases.push_back(cx);
+				continue;
+			}
+			if (auto *rmw = dyn_cast<AtomicRMWInst>(&I)) {
+				if (rmw->getOperation() == AtomicRMWInst::Xchg &&
+				    rmw->getType()->isIntegerTy(32) && isConst(rmw->getValOperand(), 0))
+					swaps.push_back(rmw);
+				continue;
+			}
+			auto *ci = dyn_cast<CallInst>(&I);
+			if (!ci)
+				continue;
+			if (isFutexMutexFn(ci->getCalledFunction(), "14lock_contended"))
+				contended.push_back(ci);
+			else if (isFutexMutexFn(ci->getCalledFunction(), "4wake"))
+				wakes.push_back(ci);
+			else if (calleeStartsWith(ci, "core::sync::atomic::atomic_compare_exchange::<u32>") &&
+				 ci->arg_size() >= 3 && isConst(ci->getArgOperand(1), 0) &&
+				 isConst(ci->getArgOperand(2), 1))
+				cases.push_back(ci);
+			else if (calleeStartsWith(ci, "core::sync::atomic::atomic_swap::<u32>") &&
+				 ci->arg_size() >= 2 && isConst(ci->getArgOperand(1), 0))
+				swaps.push_back(ci);
+		}
+		auto dem = llvm::demangle(F.getName().str());
+		const bool isTryLock = StringRef(dem).starts_with("<std::sync::poison::mutex::Mutex<") &&
+				       StringRef(dem).ends_with(">::try_lock");
+
+		/* Operand 0 is the address for the helper calls and for both instructions */
+		for (auto *slow : contended) {
+			Instruction *cas = nullptr;
+			for (auto *c : cases)
+				if (samePtr(c->getOperand(0), slow->getArgOperand(0)))
+					cas = cas ? slow /* ambiguous */ : c;
+			auto *retTy = cas ? dyn_cast<StructType>(cas->getType()) : nullptr;
+			if (!cas || cas == slow || !retTy || retTy->getNumElements() != 2) {
+				++missed;
+				missedIn.insert(llvm::demangle(F.getName().str()));
+				continue;
+			}
+			IRBuilder<> B(cas);
+			B.CreateCall(lockFn, {cas->getOperand(0)});
+			/* Success: Ok(0) from the helper, { 0, true } from the instruction */
+			Constant *ok = Constant::getNullValue(retTy);
+			if (isa<AtomicCmpXchgInst>(cas))
+				ok = ConstantStruct::get(retTy, {ConstantInt::get(i32, 0),
+								 ConstantInt::getTrue(ctx)});
+			cas->replaceAllUsesWith(ok);
+			cas->eraseFromParent();
+			cases.erase(std::find(cases.begin(), cases.end(), cas));
+			++locks;
+		}
+		for (auto *wake : wakes) {
+			Instruction *swap = nullptr;
+			for (auto *c : swaps)
+				if (samePtr(c->getOperand(0), wake->getArgOperand(0)))
+					swap = swap ? wake : c;
+			if (!swap || swap == wake || !swap->getType()->isIntegerTy(32)) {
+				++missed;
+				missedIn.insert(llvm::demangle(F.getName().str()));
+				continue;
+			}
+			IRBuilder<> B(swap);
+			B.CreateCall(unlockFn, {swap->getOperand(0)});
+			swap->replaceAllUsesWith(ConstantInt::get(i32, 1)); /* was locked, no waiters */
+			swap->eraseFromParent();
+			swaps.erase(std::find(swaps.begin(), swaps.end(), swap));
+			++unlocks;
+		}
+		if (isTryLock && cases.size() == 1) {
+			auto *cas = cases[0];
+			auto *retTy = dyn_cast<StructType>(cas->getType());
+			if (retTy && retTy->getNumElements() == 2) {
+				IRBuilder<> B(cas);
+				auto *r = B.CreateCall(trylockFn, {cas->getOperand(0)});
+				/* helper: { 0 = Ok / 1 = Err, value }; instruction: { old, success } */
+				Value *second = r;
+				if (isa<AtomicCmpXchgInst>(cas))
+					second = B.CreateICmpEQ(r, ConstantInt::get(i32, 0));
+				Value *res = B.CreateInsertValue(PoisonValue::get(retTy), r, 0);
+				res = B.CreateInsertValue(res, second, 1);
+				cas->replaceAllUsesWith(res);
+				cas->eraseFromParent();
+				++trylocks;
+			}
+		}
+	}
+	if (missed)
+		errs() << "DporPass: warning: " << missed
+		       << " Mutex lock/unlock site(s) did not have the expected shape and keep the "
+			  "compare-and-swap model\n";
+	for (const auto &name : missedIn)
+		errs() << "DporPass:   in " << name << "\n";
+	if (!locks || !unlocks)
+		errs() << "DporPass: note: no std Mutex use was rewritten (" << locks << " lock, "
+		       << unlocks << " unlock, " << trylocks << " try_lock sites)\n";
+}
+
+/*
+ * The standard library's own bookkeeping around threads (the thread-id counter, the
+ * handles' reference counts, locks around the environment and the stack-guard tables...)
+ * is full of atomics. Exploring their interleavings multiplies the state space by
+ * thousands without ever changing what the program under test observes.
+ *
+ * Functions are therefore put into three classes by their path:
+ *   Internal  std's runtime machinery: accesses made while one of these is on the stack
+ *             run natively (and, with threads being fibers, atomically)
+ *   User      code of any crate outside the standard library: always explored, also when
+ *             called from an Internal function (a spawned closure, for instance)
+ *   Neutral   everything else (core, alloc, std::sync, ...): as their caller
+ */
+enum class RustClass { Internal, User, Neutral };
+
+auto classifyRustFunction(StringRef mangled) -> RustClass
+{
+	auto dem = llvm::demangle(mangled.str());
+	/* "<a::b::C as x::Y>::f", "<&a::b::C>::f", "a::b::f": find the first path */
+	size_t at = 0;
+	while (at < dem.size() && !(std::isalpha(static_cast<unsigned char>(dem[at])) || dem[at] == '_'))
+		++at;
+	for (StringRef kw : {"dyn ", "mut ", "const ", "unsafe ", "extern "})
+		if (StringRef(dem).substr(at).starts_with(kw))
+			at += kw.size();
+	auto path = StringRef(dem).substr(at);
+	auto crate = path.take_until([](char c) { return c == ':' || c == '<' || c == ' ' || c == '>'; });
+	if (!path.substr(crate.size()).starts_with("::"))
+		return RustClass::Neutral; /* a C-style or compiler-generated symbol */
+
+	static const char *const stdFamily[] = {"core", "alloc", "std", "test", "hashbrown",
+						"std_detect", "rustc_demangle", "gimli", "addr2line",
+						"object", "miniz_oxide", "memchr", "adler2", "libc",
+						"cfg_if", "compiler_builtins", "panic_abort",
+						"panic_unwind", "unwind", "getopts", "rustc_std_workspace_core",
+						"rustc_std_workspace_alloc", "proc_macro"};
+	bool isStd = false;
+	for (const auto *c : stdFamily)
+		isStd |= crate == c;
+	if (!isStd)
+		return RustClass::User;
+
+	static const char *const internal[] = {
+		"std::thread::lifecycle", "std::thread::builder",   "std::thread::id",
+		"std::thread::current",	  "std::thread::main_thread", "std::thread::spawnhook",
+		"std::thread::join_handle", "std::thread::functions::spawn", "std::thread::scoped",
+		"std::sys::thread::",	  "std::sys::pal::",	    "std::sys::env",
+		"std::sys::thread_local", "std::sys::stdio",	    "std::sys::alloc",
+		"std::env::",		  "std::rt::",		    "std::panicking::",
+		"std::panic::",		  "std::io::",		    "std::alloc::",
+		"std::backtrace",	  "test::"};
+	for (const auto *prefix : internal)
+		if (path.starts_with(prefix))
+			return RustClass::Internal;
+	return RustClass::Neutral;
+}
+
+void markRustRegions(Module &M)
+{
+	auto &ctx = M.getContext();
+	auto *i32 = Type::getInt32Ty(ctx);
+	auto *voidTy = Type::getVoidTy(ctx);
+	auto internal = M.getOrInsertFunction("__dpor_internal", FunctionType::get(voidTy, {i32}, false));
+	auto userEnter = M.getOrInsertFunction("__dpor_user_enter", FunctionType::get(i32, false));
+	auto userLeave = M.getOrInsertFunction("__dpor_user_leave", FunctionType::get(voidTy, {i32}, false));
+
+	for (auto &F : M) {
+		if (F.isDeclaration() || F.getName().starts_with("__dpor_") || F.getName() == "main" ||
+		    F.hasFnAttribute(Attribute::Naked))
+			continue;
+		auto cls = classifyRustFunction(F.getName());
+		if (cls == RustClass::Neutral)
+			continue;
+		SmallVector<ReturnInst *, 4> rets;
+		bool musttail = false;
+		for (auto &I : instructions(F)) {
+			if (auto *r = dyn_cast<ReturnInst>(&I))
+				rets.push_back(r);
+			if (auto *c = dyn_cast<CallInst>(&I))
+				musttail |= c->isMustTailCall();
+		}
+		if (musttail)
+			continue;
+		IRBuilder<> B(&*F.getEntryBlock().getFirstInsertionPt());
+		Value *saved = nullptr;
+		if (cls == RustClass::Internal)
+			B.CreateCall(internal, {B.getInt32(1)});
+		else
+			saved = B.CreateCall(userEnter);
+		for (auto *r : rets) {
+			IRBuilder<> RB(r);
+			if (cls == RustClass::Internal)
+				RB.CreateCall(internal, {RB.getInt32(-1)});
+			else
+				RB.CreateCall(userLeave, {saved});
+		}
+	}
+}
+
 } // namespace
 
-auto DporPass::run(Module &M, ModuleAnalysisManager & /*AM*/) -> PreservedAnalyses
+auto DporPass::run(Module &M, ModuleAnalysisManager &AM) -> PreservedAnalyses
 {
 	DporStats local;
 	auto &stats = stats_ ? *stats_ : local;
 
-	if (!prepareForNativeLink(M))
+	Function *entry = nullptr;
+	if (rustMode) {
+		auto tests = discoverRustTests(M);
+		if (tests.empty())
+			report_fatal_error("DporPass: no #[test] functions found in the module");
+		if (!testsOut.empty()) {
+			std::error_code ec;
+			raw_fd_ostream out(testsOut, ec);
+			if (ec)
+				report_fatal_error("DporPass: cannot write the test list");
+			for (const auto &t : tests)
+				out << t.name << "\n";
+		}
+		entry = buildRustEntry(M, tests);
+		redirectRustLibcCalls(M);
+		lowerRustMutexes(M);
+		replaceRustMutexSlowPath(M);
+	}
+
+	if (!prepareForNativeLink(M, entry))
 		report_fatal_error("DporPass: the module does not define main()");
+	if (rustMode) {
+		GlobalDCEPass().run(M, AM);
+		if (skipStdInternals)
+			markRustRegions(M);
+	}
 
 	Instrumenter instr(M, stats);
 	for (auto &F : M) {

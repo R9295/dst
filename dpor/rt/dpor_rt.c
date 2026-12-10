@@ -22,9 +22,15 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <elf.h>
+#include <stdarg.h>
+#include <sys/syscall.h>
+#include <asm/prctl.h>
 
-#define DPOR_STACK_SIZE (256UL * 1024)	      /* per thread (thread 0 uses the process stack) */
-#define DPOR_ARENA_SIZE (1UL * 1024 * 1024)   /* per thread: malloc + address-taken locals */
+#define DPOR_STACK_SIZE (1024UL * 1024)	      /* per thread (thread 0 uses the process stack) */
+#define DPOR_ARENA_SIZE (2UL * 1024 * 1024)   /* per thread: malloc + address-taken locals */
+#define DPOR_MAIN_STACK (4UL * 1024 * 1024)   /* explored part of thread 0's stack */
+#define DPOR_TCB_SIZE 4096UL		      /* bytes of libc's thread descriptor we clone */
 #define DPOR_MAX_ATEXIT 16
 
 enum { FIBER_UNUSED = 0, FIBER_CREATED, FIBER_STARTED };
@@ -34,6 +40,7 @@ struct fiber {
 	void *(*start)(void *);
 	void *arg;
 	int state;
+	uint64_t fsbase; /* this thread's own thread-local storage */
 };
 
 static struct fiber fibers[DPOR_MAX_THREADS];
@@ -43,6 +50,8 @@ static int dpor_on;
 
 static char *stacks;
 static char *arena;
+static char *tls_area;
+static uint64_t tls_slot_size, tls_tcb_off, tls_image_size;
 static uint64_t arena_used[DPOR_MAX_THREADS];
 static uintptr_t region_lo[DPOR_MAX_REGIONS], region_len[DPOR_MAX_REGIONS];
 
@@ -95,9 +104,27 @@ static void __attribute__((noreturn)) die(const char *msg)
 	_exit(70);
 }
 
+/* Rust: >0 while the thread is inside the standard library's own machinery */
+static int internal_depth[DPOR_MAX_THREADS];
+
+void __dpor_internal(int delta) { internal_depth[cur] += delta; }
+int __dpor_user_enter(void)
+{
+	int old = internal_depth[cur];
+
+	internal_depth[cur] = 0;
+	return old;
+}
+void __dpor_user_leave(int old) { internal_depth[cur] = old; }
+
 static inline int explored(uintptr_t a)
 {
-	return dpor_on && (a - region_lo[0] < region_len[0] || a - region_lo[1] < region_len[1]);
+	if (!dpor_on || internal_depth[cur])
+		return 0;
+	for (int i = 0; i < DPOR_MAX_REGIONS; i++)
+		if (a - region_lo[i] < region_len[i])
+			return 1;
+	return 0;
 }
 
 /*
@@ -114,6 +141,8 @@ static uint64_t dpor_event(uint64_t desc, uint64_t a, uint64_t b, uint64_t c)
 	if ((int)next != me) {
 		cur = (int)next;
 		fibers[next].state = FIBER_STARTED;
+		if (fibers[next].fsbase != fibers[me].fsbase)
+			syscall(SYS_arch_prctl, ARCH_SET_FS, fibers[next].fsbase);
 		dpor_switch(&fibers[me].rsp, fibers[next].rsp);
 	}
 	return slots[me].r;
@@ -278,6 +307,49 @@ void *__dpor_alloc(uint64_t size, uint64_t align)
 /* GenMC's internal functions (see genmc/lli/runtime-include/c/genmc_internal.h)         */
 /* ------------------------------------------------------------------------------------ */
 
+/*
+ * Thread-local storage. Every fiber gets its own copy of the program's TLS image and of
+ * libc's thread descriptor (which sits at the FS base, right after the TLS block), so
+ * `__thread` / `thread_local!` variables behave as they do with real threads.
+ */
+extern const Elf64_Ehdr __ehdr_start;
+
+static void tls_setup(void)
+{
+	const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)&__ehdr_start + __ehdr_start.e_phoff);
+	uint64_t align = 64, memsz = 0;
+
+	for (int i = 0; i < __ehdr_start.e_phnum; i++) {
+		if (ph[i].p_type != PT_TLS)
+			continue;
+		memsz = ph[i].p_memsz;
+		if (ph[i].p_align > align)
+			align = ph[i].p_align;
+	}
+	tls_image_size = (memsz + align - 1) & ~(align - 1);
+	tls_tcb_off = (tls_image_size + 4095) & ~4095UL;
+	tls_slot_size = tls_tcb_off + DPOR_TCB_SIZE;
+	tls_area = mmap(NULL, DPOR_MAX_THREADS * tls_slot_size, PROT_READ | PROT_WRITE,
+			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (tls_area == MAP_FAILED)
+		die("mmap failed");
+	/* Slot 0 keeps a pristine copy of the main thread's block, taken before the test runs */
+	syscall(SYS_arch_prctl, ARCH_GET_FS, &fibers[0].fsbase);
+	memcpy(tls_area + tls_tcb_off - tls_image_size, (char *)fibers[0].fsbase - tls_image_size,
+	       tls_image_size + DPOR_TCB_SIZE);
+}
+
+static uint64_t tls_new(uint64_t tid)
+{
+	char *tcb = tls_area + tid * tls_slot_size + tls_tcb_off;
+
+	memcpy(tcb - tls_image_size, tls_area + tls_tcb_off - tls_image_size,
+	       tls_image_size + DPOR_TCB_SIZE);
+	*(uint64_t *)(tcb + 0x00) = (uint64_t)(uintptr_t)tcb; /* tcbhead_t.tcb */
+	*(uint64_t *)(tcb + 0x10) = (uint64_t)(uintptr_t)tcb; /* tcbhead_t.self */
+	return (uint64_t)(uintptr_t)tcb;
+}
+
 void *__VERIFIER_malloc(size_t size) { return __dpor_alloc(size, 16); }
 void *__VERIFIER_malloc_aligned(size_t align, size_t size) { return __dpor_alloc(size, align); }
 void __VERIFIER_free(void *p) { (void)p; }
@@ -300,6 +372,7 @@ int __VERIFIER_thread_create(const void *attr, void *(*start)(void *), void *arg
 	f->start = start;
 	f->arg = arg;
 	f->state = FIBER_CREATED;
+	f->fsbase = tls_new(tid);
 
 	/* First switch "returns" into fiber_entry with a correctly aligned stack */
 	sp = (uint64_t *)(stacks + tid * DPOR_STACK_SIZE);
@@ -348,11 +421,43 @@ void __VERIFIER_lockZNE_spin_end(void)
 	dpor_event(DPOR_DESC(DPOR_OP_LOCK_ZNE_SPIN_END, 0, 0, 0, 0), 0, 0, 0);
 }
 
+static void futex_wait(uint32_t *addr, uint32_t expected);
+
 static int mutex_op(unsigned op, void *m)
 {
-	if (!explored((uintptr_t)m))
-		die("mutex outside the explored memory");
-	return (int)dpor_event(DPOR_DESC(op, 4, 0, 0, 0), (uint64_t)(uintptr_t)m, 0, 0);
+	uint32_t *word = m;
+
+	if (explored((uintptr_t)m))
+		return (int)dpor_event(DPOR_DESC(op, 4, DPOR_ORD_SEQ_CST, 0, 0), (uint64_t)(uintptr_t)m,
+				       0, 0);
+
+	/* Not explored (before the snapshot, or inside the standard library's own
+	 * machinery): the lock word in memory is the truth. A lock found taken is held by
+	 * a thread that was switched out inside its critical section; wait for it. */
+	switch (op) {
+	case DPOR_OP_MUTEX_INIT:
+		*word = 0;
+		return 0;
+	case DPOR_OP_MUTEX_DESTROY:
+		*word = 0xffffffffU;
+		return 0;
+	case DPOR_OP_MUTEX_LOCK:
+		while (*word != 0) {
+			if (!dpor_on)
+				die("deadlock on a mutex before the explored region");
+			futex_wait(word, *word);
+		}
+		*word = 1;
+		return 0;
+	case DPOR_OP_MUTEX_TRYLOCK:
+		if (*word != 0)
+			return 1;
+		*word = 1;
+		return 0;
+	default:
+		*word = 0;
+		return 0;
+	}
 }
 
 int __VERIFIER_mutex_init(void *m, const void *attr)
@@ -416,8 +521,13 @@ static void dpor_init(void)
 	init.version = DPOR_ABI_VERSION;
 	init.max_threads = DPOR_MAX_THREADS;
 	init.slots = (uint64_t)(uintptr_t)slots;
-	init.num_regions = 2;
-	for (int i = 0; i < 2; i++) {
+	/* Stacks too: Rust keeps atomics and locks in locals (shared through thread::scope) */
+	region_lo[2] = (uintptr_t)stacks;
+	region_len[2] = DPOR_MAX_THREADS * DPOR_STACK_SIZE;
+	region_lo[3] = ((uintptr_t)__builtin_frame_address(0) & ~4095UL) + 4096 - DPOR_MAIN_STACK;
+	region_len[3] = DPOR_MAIN_STACK;
+	init.num_regions = DPOR_MAX_REGIONS;
+	for (int i = 0; i < DPOR_MAX_REGIONS; i++) {
 		init.regions[i].start = region_lo[i];
 		init.regions[i].size = region_len[i];
 	}
@@ -426,6 +536,7 @@ static void dpor_init(void)
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	fibers[0].state = FIBER_STARTED;
+	tls_setup();
 
 	/* Every execution starts here: the host snapshots now and restores before each run */
 	if (dethv_snapshot() != 1)
@@ -443,4 +554,167 @@ int main(int argc, char **argv, char **envp)
 		atexit_fns[--atexit_cnt]();
 	fflush(stdout);
 	thread_finish((uint64_t)(int64_t)rc);
+}
+
+/* ------------------------------------------------------------------------------------ */
+/* Rust: the pass redirects the libc calls std is built on to these (see DporPass.cpp)    */
+/* ------------------------------------------------------------------------------------ */
+
+int __dpor_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *),
+			  void *arg)
+{
+	*thread = (pthread_t)__VERIFIER_thread_create(attr, start, arg);
+	return 0;
+}
+
+int __dpor_pthread_join(pthread_t thread, void **retval)
+{
+	void *r = __VERIFIER_thread_join((long)thread);
+
+	if (retval)
+		*retval = r;
+	return 0;
+}
+
+int __dpor_pthread_detach(pthread_t thread)
+{
+	(void)thread;
+	return 0;
+}
+
+/*
+ * The heap. Blocks come from the calling thread's arena, so their addresses do not depend
+ * on the interleaving; nothing is reused within an execution. Blocks that libc itself
+ * allocated (outside the arena) are passed back to libc.
+ */
+struct heap_hdr {
+	uint64_t size, pad;
+};
+
+static inline int in_arena(const void *p)
+{
+	return arena && (uintptr_t)p - (uintptr_t)arena < DPOR_MAX_THREADS * DPOR_ARENA_SIZE;
+}
+
+static void *heap_alloc(uint64_t size, uint64_t align)
+{
+	char *base;
+	struct heap_hdr *h;
+
+	if (align < 16)
+		align = 16;
+	base = __dpor_alloc(size + align, align);
+	h = (struct heap_hdr *)(base + align - sizeof(*h));
+	h->size = size;
+	return base + align;
+}
+
+void *__dpor_malloc(size_t size) { return arena ? heap_alloc(size, 16) : malloc(size); }
+
+void *__dpor_calloc(size_t n, size_t size)
+{
+	if (!arena)
+		return calloc(n, size);
+	if (size && n > (size_t)-1 / size)
+		return NULL;
+	return heap_alloc(n * size, 16); /* arena memory is fresh, hence zero */
+}
+
+void *__dpor_aligned_alloc(size_t align, size_t size)
+{
+	return arena ? heap_alloc(size, align) : aligned_alloc(align, size);
+}
+
+int __dpor_posix_memalign(void **out, size_t align, size_t size)
+{
+	if (!arena)
+		return posix_memalign(out, align, size);
+	*out = heap_alloc(size, align);
+	return 0;
+}
+
+void __dpor_free(void *p)
+{
+	if (p && !in_arena(p))
+		free(p);
+}
+
+void *__dpor_realloc(void *p, size_t size)
+{
+	uint64_t old;
+	void *q;
+
+	if (!p)
+		return __dpor_malloc(size);
+	if (!in_arena(p))
+		return realloc(p, size);
+	old = ((struct heap_hdr *)p - 1)->size;
+	q = heap_alloc(size, 16);
+	memcpy(q, p, old < size ? old : size);
+	return q;
+}
+
+/*
+ * futex(FUTEX_WAIT, addr, expected) is modelled as "this thread continues once *addr no
+ * longer holds `expected`"; wake-ups then need no modelling at all.
+ */
+static void futex_wait(uint32_t *addr, uint32_t expected)
+{
+	dpor_event(DPOR_DESC(DPOR_OP_FUTEX_WAIT, 4, DPOR_ORD_SEQ_CST, 0, 0), (uint64_t)(uintptr_t)addr,
+		   expected, 0);
+}
+
+long __dpor_syscall(long nr, ...)
+{
+	va_list ap;
+	long a[6];
+
+	va_start(ap, nr);
+	for (int i = 0; i < 6; i++)
+		a[i] = va_arg(ap, long);
+	va_end(ap);
+
+	if (nr == SYS_futex && dpor_on) {
+		int op = (int)a[1] & 0x7f;
+
+		if (op == 0 /* FUTEX_WAIT */ || op == 9 /* FUTEX_WAIT_BITSET */)
+			futex_wait((uint32_t *)a[0], (uint32_t)a[2]);
+		return 0;
+	}
+	return syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+
+/* Slow path of std::sync::Mutex (futex flavour): 0 = unlocked, 1 = locked */
+void __dpor_futex_mutex_lock(uint32_t *state)
+{
+	const uint32_t desc = 4 | DPOR_ORD_ACQUIRE << 8 | DPOR_ORD_RELAXED << 16;
+
+	for (;;) {
+		struct dpor_cas_ret r = __dpor_cas(state, 0, 1, desc);
+
+		if (r.ok)
+			return;
+		futex_wait(state, (uint32_t)r.old);
+	}
+}
+
+struct dpor_rust_test {
+	const char *name;
+	uint64_t name_len;
+	void (*run)(void *result);
+};
+
+int __dpor_run_rust_test(int argc, char **argv, const struct dpor_rust_test *tests, uint64_t n)
+{
+	uint64_t result[8] = {0}; /* Result<(), String>, written through sret */
+	const char *want = argc > 1 ? argv[1] : "";
+	size_t len = strlen(want);
+
+	for (uint64_t i = 0; i < n; i++) {
+		if (tests[i].name_len == len && memcmp(tests[i].name, want, len) == 0) {
+			tests[i].run(result);
+			return 0;
+		}
+	}
+	die("no such test (pass the test's full name as the first argument)");
 }

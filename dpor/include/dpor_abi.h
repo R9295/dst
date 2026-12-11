@@ -24,19 +24,21 @@
 #define DPOR_HC_INIT  0x44455480ULL /* DETHV_HC_USER_BASE + 0 */
 #define DPOR_HC_EVENT 0x44455481ULL /* DETHV_HC_USER_BASE + 1 */
 
-#define DPOR_ABI_VERSION 2
-#define DPOR_MAX_THREADS 32
-#define DPOR_MAX_REGIONS 8
+#define DPOR_ABI_VERSION 4
+#define DPOR_MAX_THREADS 64
+#define DPOR_MAX_REGIONS 32
 
-/* desc = op | size << 8 | ord << 16 | aux << 24 | aux2 << 32 */
+/* desc = op | size << 8 | ord << 16 | aux << 24 | aux2 << 32 | loc << 40 */
 #define DPOR_DESC(op, size, ord, aux, aux2)                                              \
 	((uint64_t)(op) | ((uint64_t)(size) << 8) | ((uint64_t)(ord) << 16) |              \
 	 ((uint64_t)(aux) << 24) | ((uint64_t)(aux2) << 32))
+#define DPOR_DESC_WITH_LOC(d, loc) ((d) | (((uint64_t)((uint32_t)(loc) & 0xffffffU)) << 40))
 #define DPOR_DESC_OP(d)   ((unsigned)((d) & 0xff))
 #define DPOR_DESC_SIZE(d) ((unsigned)(((d) >> 8) & 0xff))
 #define DPOR_DESC_ORD(d)  ((unsigned)(((d) >> 16) & 0xff))
 #define DPOR_DESC_AUX(d)  ((unsigned)(((d) >> 24) & 0xff))
 #define DPOR_DESC_AUX2(d) ((unsigned)(((d) >> 32) & 0xff))
+#define DPOR_DESC_LOC(d)  ((uint32_t)(((d) >> 40) & 0xffffffU))
 
 enum dpor_op {
 	DPOR_OP_NONE = 0,
@@ -45,6 +47,11 @@ enum dpor_op {
 	DPOR_OP_RMW,	       /* a = addr, b = operand, aux = dpor_rmw -> r = old value        */
 	DPOR_OP_CAS,	       /* a = addr, b = expected, c = desired,
 				  aux = failure ordering, aux2 = weak   -> r = old, r2 = success */
+	DPOR_OP_FENCE,	       /* ord = memory ordering                                         */
+	DPOR_OP_NA_LOAD,       /* a = addr, b = len (bytes)                                     */
+	DPOR_OP_NA_STORE,      /* a = addr, b = len (bytes)                                     */
+	DPOR_OP_ALLOC,	       /* a = addr, b = size, c = align, aux = alloc flags              */
+	DPOR_OP_FREE,	       /* a = addr                                                      */
 	DPOR_OP_THREAD_CREATE, /* a = start routine, b = argument       -> r = tid              */
 	DPOR_OP_THREAD_JOIN,   /* a = tid                               -> r = return value     */
 	DPOR_OP_THREAD_FINISH, /* a = return value                      (does not return)       */
@@ -60,7 +67,8 @@ enum dpor_op {
 	DPOR_OP_MUTEX_UNLOCK,  /* a = mutex                                                     */
 	DPOR_OP_MUTEX_DESTROY, /* a = mutex                                                     */
 	DPOR_OP_ERROR,	       /* a = message, b = length               (does not return)       */
-	DPOR_OP_FUTEX_WAIT, /* a = addr, b = expected: returns once *addr != expected */
+	DPOR_OP_FUTEX_WAIT, /* a = addr, b = expected, aux = flags: returns once *addr != expected */
+	DPOR_OP_OPTIONAL,   /*                                       -> r = 0 or 1 (expanded) */
 	DPOR_OP_LAST
 };
 
@@ -99,13 +107,33 @@ struct dpor_slot {
 	uint64_t r2;
 };
 
+#define DPOR_ALLOC_HEAP 1U
+#define DPOR_ALLOC_ZERO 2U
+
+#define DPOR_FUTEX_TIMED 1U /* timed futex wait: blocking is pruned (timeout branch explored) */
+
+#define DPOR_INIT_FLAG_NO_NA     1U /* guest does not report plain (non-atomic) accesses */
+#define DPOR_INIT_FLAG_NO_UNINIT 2U /* skip uninit checks (Rust padding/MaybeUninit/sret) */
+
+struct dpor_loc {
+	uint64_t file; /* guest pointer to NUL-terminated file path */
+	uint64_t func; /* guest pointer to NUL-terminated function name */
+	uint32_t line;
+	uint32_t pad;
+};
+
 struct dpor_init {
 	uint32_t version;
 	uint32_t max_threads;
 	uint64_t slots; /* guest address of struct dpor_slot[max_threads] */
+	uint64_t arena_start;
+	uint64_t arena_size;
+	uint32_t flags;
 	uint32_t num_regions;
-	uint32_t pad;
-	struct dpor_region regions[DPOR_MAX_REGIONS]; /* explored memory */
+	struct dpor_region regions[DPOR_MAX_REGIONS]; /* static explored memory */
+	uint64_t locs;				      /* guest address of dpor_loc[num_locs] */
+	uint32_t num_locs;
+	uint32_t pad2;
 };
 
 #endif /* DPOR_ABI_H */

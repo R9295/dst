@@ -48,9 +48,13 @@ struct Options {
 	bool trace = false;
 	bool printGraphs = false;
 	bool printBlocked = false;
+	bool printErrorTrace = false;
 	bool showOutput = false;
 	bool outcomes = false;
 	bool lockOpt = true;
+	bool liveness = true;
+	bool expectPanic = false;
+	std::string expectPanicMsg;
 	uint64_t maxEvents = 20000;  /* per run; more means some thread never stops */
 	uint64_t maxRuns = 0;
 	size_t ramMiB = 256;
@@ -60,10 +64,11 @@ struct Options {
 
 const char *const opNames[DPOR_OP_LAST] = {
 	"none",	      "load",	       "store",	       "rmw",	      "cas",
+	"fence",      "na-load",       "na-store",     "alloc",	      "free",
 	"create",     "join",	       "finish",       "kill",	      "assume-fail",
 	"loop-begin", "spin-start",    "fai-spin-end", "lock-spin-end", "mutex-init",
 	"lock",	      "trylock",       "unlock",       "mutex-destroy", "error",
-	"futex-wait"};
+	"futex-wait", "optional"};
 
 [[noreturn]] void fatal(const std::string &msg)
 {
@@ -71,11 +76,71 @@ const char *const opNames[DPOR_OP_LAST] = {
 	std::exit(2);
 }
 
+class DetHVDriver : public GenMCDriver {
+public:
+	explicit DetHVDriver(std::shared_ptr<const Config> conf) : GenMCDriver(std::move(conf)) {}
+
+	[[nodiscard]] auto isThreadBlocked(int tid) const -> bool
+	{
+		return getExec().getGraph().isThreadBlocked(tid);
+	}
+
+	[[nodiscard]] auto isBlockedAt(Event pos) const -> bool
+	{
+		return genmc::isa_and_present<BlockLabel>(getExec().getGraph().getEventLabel(pos));
+	}
+
+	[[nodiscard]] auto getLastThreadLabel(int tid) const -> const EventLabel *
+	{
+		return getExec().getGraph().getLastThreadLabel(tid);
+	}
+
+	[[nodiscard]] auto getGraph() const -> const ExecutionGraph &
+	{
+		return getExec().getGraph();
+	}
+
+	/* True iff `curr` is co-after (or equal to) `prev` at `addr` in the current graph. */
+	[[nodiscard]] auto isCoAfterOrEqual(SAddr addr, Event prev, Event curr) const -> bool
+	{
+		if (prev == curr)
+			return true;
+		const auto &g = getExec().getGraph();
+		if (!g.containsLoc(addr))
+			return true;
+		for (const auto &w : g.co(addr)) {
+			if (w.getPos() == prev)
+				return true;  /* saw prev first -> curr is after prev */
+			if (w.getPos() == curr)
+				return false; /* saw curr first -> curr is before prev */
+		}
+		return true;
+	}
+};
+
 class Explorer {
 public:
-	Explorer(const Options &opts, dethv_vm_t *vm, GenMCDriver *driver)
-		: opts_(opts), vm_(vm), driver_(driver)
-	{}
+	Explorer(const Options &opts, dethv_vm_t *vm) : opts_(opts), vm_(vm) {}
+
+	void attachDriver(DetHVDriver *driver)
+	{
+		driver_ = driver;
+		regions_.clear();
+		for (uint32_t i = 0; i < initCfg_.num_regions; i++) {
+			const auto &r = initCfg_.regions[i];
+			if (r.size == 0)
+				continue;
+			auto base = driver_->allocateGlobal(ASize(r.size), 4096);
+			regions_.push_back({r.start, r.size, base});
+			if (opts_.trace)
+				std::fprintf(stderr,
+					     "[dethv-dpor] explored region %u: guest 0x%" PRIx64
+					     " + 0x%" PRIx64 "\n",
+					     i, r.start, r.size);
+		}
+	}
+
+	[[nodiscard]] auto initFlags() const -> uint32_t { return initCfg_.flags; }
 
 	/* ---- hypercalls -------------------------------------------------------------- */
 
@@ -97,8 +162,11 @@ public:
 
 	enum class End { None, Finished, Blocked, Error };
 
-	void startExecution()
+	void startExecution(bool errorReplay = false)
 	{
+		errorReplay_ = errorReplay;
+		if (!errorReplay)
+			lastNaErrLoc_.reset();
 		threads_.clear();
 		actions_.clear();
 		addThread(0);
@@ -108,37 +176,192 @@ public:
 		aborted_ = false;
 		eventsThisRun_ = 0;
 		boundHit_ = false;
-		known_.clear();
+		allocs_.clear();
+		execCoMax_.clear();
 	}
 
-	/* The run ended with a thread still waiting for a lock, a futex or a polled location:
-	 * nothing in this execution will ever let it continue */
+	/* Returns the co-maximal store to rLab's address (excluding writes whose prefix
+	 * contains rLab, matching GenMC's threadReadsMaximal), or InitLabel if none exists. */
+	static auto getCoMaxForRead(const ExecutionGraph &g, const ReadLabel *rLab)
+		-> const EventLabel *
+	{
+		auto rco = g.rco(rLab->getAddr());
+		auto it = std::ranges::find_if(rco, [&](const auto &sLab) {
+			return !sLab.getPrefixView().contains(rLab->getPos());
+		});
+		return it == std::ranges::end(rco)
+			       ? static_cast<const EventLabel *>(g.getInitLabel())
+			       : static_cast<const EventLabel *>(&*it);
+	}
+
+	/* True iff every read in the last iteration of tid's spinloop read its co-maximal value.
+	 * When `phiSpin` is true (a pre-loaded header-PHI loop where iter 1 tested a pre-loop
+	 * load and reloaded at the latch before assume(false)), also require that any pre-loop
+	 * load of the same address read the same store as the latch reload (otherwise iter 2
+	 * would see the updated value and may exit). */
+	static auto spinloopReadsMaximal(const ExecutionGraph &g, int tid, bool phiSpin) -> bool
+	{
+		const auto *blk = g.getLastThreadLabel(tid);
+		if (!genmc::isa_and_present<SpinloopBlockLabel>(blk))
+			return false;
+		const auto *lastLab = g.po_imm_pred(blk);
+		if (!lastLab)
+			return false;
+		bool sawRead = false;
+		int spinStartIdx = -1;
+		std::vector<const ReadLabel *> iterReads;
+		for (int j = lastLab->getIndex(); j > 0; --j) {
+			const auto *lab = g.getEventLabel(Event(tid, j));
+			if (genmc::isa<SpinStartLabel>(lab)) {
+				spinStartIdx = j;
+				break;
+			}
+			if (genmc::isa<LoopBeginLabel>(lab))
+				return false;
+			if (const auto *rLab = genmc::dyn_cast<ReadLabel>(lab)) {
+				sawRead = true;
+				if (const auto *cLab = genmc::dyn_cast<CasReadLabel>(rLab);
+				    cLab && cLab->failsSpuriously())
+					return false; /* spurious weak-CAS failure is not a liveness bug */
+				if (rLab->getRf() != getCoMaxForRead(g, rLab))
+					return false;
+				iterReads.push_back(rLab);
+			}
+		}
+		if (spinStartIdx < 0 && !sawRead)
+			return false;
+		if (phiSpin && spinStartIdx > 0) {
+			for (const auto *rLab : iterReads) {
+				for (int j = spinStartIdx - 1; j > 0; --j) {
+					const auto *prev = g.getEventLabel(Event(tid, j));
+					if (const auto *pw = genmc::dyn_cast<WriteLabel>(prev);
+					    pw && pw->getAddr() == rLab->getAddr())
+						break;
+					if (const auto *pr = genmc::dyn_cast<ReadLabel>(prev);
+					    pr && pr->getAddr() == rLab->getAddr()) {
+						if (pr->getRf() != rLab->getRf())
+							return false;
+						break;
+					}
+				}
+			}
+		}
+		return true;
+	}
+
+	/* Inspect the completed blocked execution graph for a genuine deadlock or
+	 * non-terminating spinloop. Must be called only for non-moot blocked executions
+	 * (after handleExecutionEnd() incremented exploredBlocked). */
 	[[nodiscard]] auto deadlocked() const -> std::optional<std::string>
 	{
-		if (end_ != End::Blocked || aborted_)
+		if (end_ != End::Blocked || aborted_ || !driver_)
 			return std::nullopt;
-		/* A thread stopped by an assume (GenMC's spin-loop assumes included) or at the
-		 * loop bound may be whom the others wait for; such a run is a pruned branch of
-		 * the exploration, not a deadlock of the program */
 		if (boundHit_)
 			return std::nullopt;
-		for (const auto &t : threads_)
-			if (t.state == Thread::Blocked || (t.state == Thread::Parked && !t.tried))
-				return std::nullopt; /* the latter: GenMC stopped scheduling a thread
-						      * it found to be in a spin loop */
-		for (size_t i = 0; i < threads_.size(); i++) {
-			const auto &t = threads_[i];
-			if (t.state != Thread::Parked || !t.waiting)
+
+		const auto &g = driver_->getGraph();
+		std::optional<std::string> finding;
+		std::optional<std::string> joinFinding;
+
+		auto locSuffix = [&](int tid) -> std::string {
+			if (std::cmp_greater_equal(tid, threads_.size()))
+				return "";
+			uint32_t id = threads_[tid].lastLoc;
+			if (id == 0 || id > locs_.size())
+				return "";
+			const auto &d = locs_[id - 1];
+			return d.file.empty() ? "" : std::format(" (at {}:{})", d.file, d.line);
+		};
+
+		for (int i = 0; i < g.getNumThreads(); i++) {
+			const auto *last = g.getLastThreadLabel(i);
+			if (!last || genmc::isa<ThreadFinishLabel>(last))
 				continue;
-			const auto op = DPOR_DESC_OP(t.desc);
-			if (op == DPOR_OP_MUTEX_LOCK)
-				return std::format("deadlock: thread {} waits forever for a lock", i);
-			if (op == DPOR_OP_FUTEX_WAIT || op == DPOR_OP_LOAD)
-				return std::format("deadlock: thread {} waits forever for a wake-up or for a "
-						   "value to change",
-						   i);
+
+			/* A thread stopped at the loop bound, crashed under --keep-going,
+			 * already errored, or pruned by a ZNE/helper optimization may be what
+			 * other threads wait for: treat the execution as a pruned branch. */
+			if (genmc::isa<ThreadKillLabel>(last) ||
+			    genmc::isa<ErrorBlockLabel>(last) ||
+			    genmc::isa<FaiZNEBlockLabel>(last) ||
+			    genmc::isa<LockZNEBlockLabel>(last) ||
+			    genmc::isa<HelpedCASBlockLabel>(last) ||
+			    genmc::isa<ConfirmationBlockLabel>(last))
+				return std::nullopt;
+
+			if (genmc::isa<ReadOptBlockLabel>(last)) {
+				if (!finding)
+					finding = std::format(
+						"deadlock: thread {} waits forever for a lock{}", i,
+						locSuffix(i));
+				continue;
+			}
+
+			if (const auto *jBlk = genmc::dyn_cast<JoinBlockLabel>(last)) {
+				if (!joinFinding)
+					joinFinding = std::format(
+						"deadlock: thread {} waits forever to join thread {}{}",
+						i, jBlk->getChildId(), locSuffix(i));
+				continue;
+			}
+
+			if (genmc::isa<UserBlockLabel>(last)) {
+				const auto *pred = g.po_imm_pred(last);
+				auto bk = std::cmp_less(i, threads_.size()) ? threads_[i].blockKind
+									    : BlockKind::User;
+				if (genmc::isa_and_present<LockCasReadLabel>(pred))
+					bk = BlockKind::MutexLock;
+				if (bk != BlockKind::MutexLock && bk != BlockKind::FutexWait)
+					return std::nullopt; /* genuine user __VERIFIER_assume */
+				const auto *rLab = genmc::dyn_cast_if_present<ReadLabel>(pred);
+				if (!rLab || rLab->getRf() != getCoMaxForRead(g, rLab))
+					return std::nullopt; /* stale read; a later write occurred */
+				if (!finding) {
+					finding = bk == BlockKind::MutexLock
+							  ? std::format("deadlock: thread {} waits "
+									"forever for a lock{}",
+									i, locSuffix(i))
+							  : std::format("deadlock: thread {} waits "
+									"forever on a futex{}",
+									i, locSuffix(i));
+				}
+				continue;
+			}
+
+			if (genmc::isa<SpinloopBlockLabel>(last)) {
+				const auto *pred = g.po_imm_pred(last);
+				if (const auto *lLab =
+					    genmc::dyn_cast_if_present<LockCasReadLabel>(pred)) {
+					if (lLab->getRf() != getCoMaxForRead(g, lLab))
+						return std::nullopt;
+					if (!finding)
+						finding = std::format(
+							"deadlock: thread {} waits forever for a lock{}",
+							i, locSuffix(i));
+					continue;
+				}
+				const bool phiSpin =
+					std::cmp_less(i, threads_.size()) &&
+					threads_[i].blockKind == BlockKind::PhiSpinloop;
+				if (!opts_.liveness || !spinloopReadsMaximal(g, i, phiSpin))
+					return std::nullopt;
+				if (!finding)
+					finding = std::format(
+						"non-terminating spinloop: thread {} spins forever{}",
+						i, locSuffix(i));
+				continue;
+			}
+
+			if (genmc::isa<BarrierBlockLabel>(last)) {
+				if (!finding)
+					finding = std::format(
+						"deadlock: thread {} waits forever at a barrier{}", i,
+						locSuffix(i));
+				continue;
+			}
+			return std::nullopt;
 		}
-		return std::nullopt;
+		return finding ? finding : joinFinding;
 	}
 
 	[[nodiscard]] auto initialised() const -> bool { return inited_; }
@@ -152,9 +375,18 @@ public:
 	/* The guest stopped on its own (exit, crash) while thread cur_ was running */
 	void guestTerminated(const std::optional<std::string> &failure)
 	{
-		if (failure && !opts_.keepGoing) {
-			auto r = driver_->handleError(nullptr, pos(cur_), *failure);
+		if (failure) {
+			if (!opts_.keepGoing) {
+				const auto *dbg = std::cmp_less(cur_, threads_.size())
+							  ? dbgForId(threads_[cur_].lastLoc)
+							  : nullptr;
+				auto r = driver_->handleError(dbg, pos(cur_), *failure);
+				advance(cur_, r.count);
+				return;
+			}
+			auto r = driver_->handleThreadKill(nullptr, pos(cur_));
 			advance(cur_, r.count);
+			threads_[cur_].state = Thread::Finished;
 			return;
 		}
 		auto r = driver_->handleThreadFinish(nullptr, pos(cur_), SVal(0));
@@ -163,15 +395,26 @@ public:
 	}
 
 private:
+	enum class BlockKind { None, User, MutexLock, FutexWait, Spinloop, PhiSpinloop, FaiZNE, LockZNE };
 	struct Thread {
 		enum State { Unstarted, Running, Parked, Finished, Blocked } state = Unstarted;
 		uint64_t desc = 0, a = 0, b = 0, c = 0; /* next action, valid while Parked */
-		bool waiting = false; /* GenMC parked it at a lock or a waiting read */
-		bool tried = false;   /* its pending action was attempted (and GenMC said retry) */
+		BlockKind blockKind = BlockKind::None;
+		bool canUnblock = false; /* Blocked at FaiZNEBlock; GenMC may unblock later */
+		uint32_t lastLoc = 0;	 /* most recent non-zero source loc_id for this thread */
 	};
 	struct Region {
 		uint64_t start, size;
 		SAddr base;
+	};
+	struct DynAlloc {
+		uint64_t start, size;
+		SAddr base;
+		bool isHeap;
+	};
+	struct CoEntry {
+		uint64_t size;
+		Event pos;
 	};
 	enum class Outcome {
 		Resume, /* done; the thread runs on to its next action */
@@ -206,10 +449,29 @@ private:
 		return dethv_read_virt(vm_, addr, out, size) == 0;
 	}
 
-	auto toSAddr(uint64_t addr, unsigned size) const -> std::optional<SAddr>
+	auto toSAddr(uint64_t addr, uint64_t size, bool *oob = nullptr) const -> std::optional<SAddr>
 	{
+		if (oob)
+			*oob = false;
+		/* Check dynamic allocations first (covers both arena and dynamic anonymous mmap) */
+		if (!allocs_.empty()) {
+			auto it = allocs_.upper_bound(addr);
+			if (it != allocs_.begin()) {
+				--it;
+				const auto &a = it->second;
+				if (addr >= a.start && addr - a.start <= a.size &&
+				    size <= a.size - (addr - a.start))
+					return a.base + ASize(addr - a.start);
+			}
+		}
+		if (arenaSize_ > 0 && addr >= arenaStart_ && addr - arenaStart_ < arenaSize_) {
+			if (oob)
+				*oob = true;
+			return std::nullopt;
+		}
 		for (const auto &r : regions_)
-			if (addr >= r.start && addr + size <= r.start + r.size)
+			if (addr >= r.start && addr - r.start <= r.size &&
+			    size <= r.size - (addr - r.start))
 				return r.base + ASize(addr - r.start);
 		return std::nullopt;
 	}
@@ -219,17 +481,18 @@ private:
 		return size >= 8 ? ~0ULL : ((1ULL << (size * 8)) - 1);
 	}
 
-	/* Plain accesses are explored too; GenMC must not see them as non-atomic */
 	static auto ordOf(uint64_t desc) -> MemOrdering
 	{
 		auto ord = DPOR_DESC_ORD(desc);
-		return ord == DPOR_ORD_PLAIN ? MemOrdering::Relaxed : static_cast<MemOrdering>(ord);
+		return static_cast<MemOrdering>(ord);
 	}
 
-	static auto kindOf(unsigned op) -> ActionKind
+	static auto kindOf(uint64_t desc) -> ActionKind
 	{
-		switch (op) {
+		switch (DPOR_DESC_OP(desc)) {
 		case DPOR_OP_LOAD:
+			return DPOR_DESC_ORD(desc) == DPOR_ORD_PLAIN ? ActionKind::NonLoad
+								     : ActionKind::Load;
 		case DPOR_OP_RMW:
 		case DPOR_OP_CAS:
 		case DPOR_OP_MUTEX_LOCK:
@@ -241,6 +504,52 @@ private:
 		}
 	}
 
+	auto readGuestCString(uint64_t va, std::unordered_map<uint64_t, std::string> &cache)
+		-> std::string
+	{
+		if (va == 0)
+			return "";
+		if (auto it = cache.find(va); it != cache.end())
+			return it->second;
+		std::string s;
+		char buf[128];
+		for (size_t off = 0; off < 1024;) {
+			size_t n = std::min(sizeof(buf), 1024 - off);
+			if (dethv_read_virt(vm_, va + off, buf, n) != 0)
+				break;
+			const auto *nul = static_cast<const char *>(std::memchr(buf, '\0', n));
+			if (nul) {
+				s.append(buf, static_cast<size_t>(nul - buf));
+				break;
+			}
+			s.append(buf, n);
+			off += n;
+		}
+		cache.emplace(va, s);
+		return s;
+	}
+
+	auto dbgForId(uint32_t id) const -> const GenMCDriver::EventDbgInfo *
+	{
+		if (!errorReplay_ || id == 0 || id > locs_.size())
+			return nullptr;
+		return &locs_[id - 1];
+	}
+
+	auto dbgFor(uint64_t desc) const -> const GenMCDriver::EventDbgInfo *
+	{
+		return dbgForId(DPOR_DESC_LOC(desc));
+	}
+
+	auto dbgForNa(int tid) const -> const GenMCDriver::EventDbgInfo *
+	{
+		if (!errorReplay_ || !lastNaErrLoc_)
+			return nullptr;
+		if (pos(tid).next() != lastNaErrLoc_->first)
+			return nullptr;
+		return dbgForId(lastNaErrLoc_->second);
+	}
+
 	auto onInit(uint64_t ptr, uint64_t len) -> uint64_t
 	{
 		struct dpor_init init;
@@ -250,16 +559,25 @@ private:
 		    init.num_regions > DPOR_MAX_REGIONS)
 			return static_cast<uint64_t>(-EINVAL);
 
+		initCfg_ = init;
 		slotsVa_ = init.slots;
-		for (uint32_t i = 0; i < init.num_regions; i++) {
-			const auto &r = init.regions[i];
-			auto base = driver_->allocateGlobal(ASize(r.size), 4096);
-			regions_.push_back({r.start, r.size, base});
-			if (opts_.trace)
-				std::fprintf(stderr,
-					     "[dethv-dpor] explored region %u: guest 0x%" PRIx64
-					     " + 0x%" PRIx64 "\n",
-					     i, r.start, r.size);
+		arenaStart_ = init.arena_start;
+		arenaSize_ = init.arena_size;
+		locs_.clear();
+		if (init.locs && init.num_locs > 0 && init.num_locs <= 1000000U) {
+			std::vector<struct dpor_loc> raw(init.num_locs);
+			if (dethv_read_virt(vm_, init.locs, raw.data(),
+					    raw.size() * sizeof(struct dpor_loc)) == 0) {
+				std::unordered_map<uint64_t, std::string> strCache;
+				locs_.reserve(raw.size());
+				for (const auto &entry : raw) {
+					GenMCDriver::EventDbgInfo info;
+					info.file = readGuestCString(entry.file, strCache);
+					info.functionName = readGuestCString(entry.func, strCache);
+					info.line = static_cast<int>(entry.line);
+					locs_.push_back(std::move(info));
+				}
+			}
 		}
 		inited_ = true;
 		return 0;
@@ -277,12 +595,15 @@ private:
 
 		auto &t = threads_[cur_];
 		t.state = Thread::Parked;
+		t.blockKind = BlockKind::None;
+		t.canUnblock = false;
 		t.desc = desc;
 		t.a = a;
 		t.b = b;
-		t.tried = false;
 		t.c = c;
-		actions_[cur_].kind = kindOf(op);
+		if (uint32_t loc = DPOR_DESC_LOC(desc))
+			t.lastLoc = loc;
+		actions_[cur_].kind = kindOf(desc);
 		return decide(stop);
 	}
 
@@ -315,6 +636,16 @@ private:
 			}
 
 			auto tid = std::get<int>(next);
+			if (std::cmp_less(tid, threads_.size()) &&
+			    threads_[tid].state == Thread::Blocked && threads_[tid].canUnblock) {
+				/* GenMC unblocked a FaiZNEBlock thread via checkReconsiderFaiSpinloop;
+				 * its hypercall already completed, so resume the fiber directly. */
+				threads_[tid].state = Thread::Running;
+				threads_[tid].blockKind = BlockKind::None;
+				threads_[tid].canUnblock = false;
+				cur_ = tid;
+				return static_cast<uint64_t>(tid);
+			}
 			if (std::cmp_greater_equal(tid, threads_.size()) ||
 			    threads_[tid].state != Thread::Parked) {
 				fail(std::format("GenMC scheduled thread {}, which is not waiting at an "
@@ -356,18 +687,34 @@ private:
 		return nullptr;
 	}
 
-	void remember(uint64_t addr, unsigned size, uint64_t val)
+	void clearExecCoMax(SAddr addr, ASize size)
 	{
-		for (unsigned i = 0; i < size; i++)
-			known_[addr + i] = (val >> (8 * i)) & 0xff;
+		const SAddr end = addr + size;
+		for (auto it = execCoMax_.begin(); it != execCoMax_.end();) {
+			const SAddr eStart = it->first;
+			const SAddr eEnd = eStart + ASize(it->second.size);
+			if (eStart < end && addr < eEnd)
+				it = execCoMax_.erase(it);
+			else
+				++it;
+		}
 	}
 
-	/* Explored stores also land in guest memory, for the uninstrumented code that reads it */
+	/* Explored stores also land in guest memory, for uninstrumented code / plain loads,
+	 * unless a coherence-later write at this address has already executed in this run. */
+	void storeCoherent(SAddr saddr, Event wpos, uint64_t addr, unsigned size, uint64_t val)
+	{
+		auto it = execCoMax_.find(saddr);
+		if (it != execCoMax_.end() && !driver_->isCoAfterOrEqual(saddr, it->second.pos, wpos))
+			return;
+		execCoMax_[saddr] = {size, wpos};
+		store(addr, size, val);
+	}
+
 	void store(uint64_t addr, unsigned size, uint64_t val)
 	{
 		if (dethv_write_virt(vm_, addr, &val, size) != 0)
 			fail("cannot write guest memory");
-		remember(addr, size, val);
 	}
 
 	void deliver(int tid, uint64_t r, uint64_t r2 = 0)
@@ -400,34 +747,29 @@ private:
 
 	/*
 	 * A read that only returns once the location no longer holds `expected` (a futex
-	 * wait). With in-place revisiting GenMC parks
-	 * the thread at the read itself; otherwise the thread is blocked for good and
-	 * GenMC explores the executions in which the read sees another value.
+	 * wait). Do NOT attach an IPR annotation here: futex words legitimately experience
+	 * concurrent writes (WW-races), which GenMC's IPR treats as a hard VE_WWRace error.
+	 * Instead, read normally and block via handleAssume(User) if the value still matches;
+	 * GenMC revisits the read when another thread writes a different value, and
+	 * deadlocked() distinguishes stale reads from genuine deadlocks via co-maximality.
 	 */
 	auto performWaitingRead(int tid, SAddr addr, ASize asize, MemOrdering ord, uint64_t mem,
-				uint64_t expected, Outcome &out) -> std::optional<uint64_t>
+				uint64_t expected, bool timed, const GenMCDriver::EventDbgInfo *dbg,
+				Outcome &out) -> std::optional<uint64_t>
 	{
 		auto &t = threads_[tid];
 		const auto mask = maskOf(asize.get());
 		const EventDeps noDeps{};
-		std::optional<Annotation> annot;
-		if (opts_.lockOpt)
-			annot = Annotation{
-				AssumeType::User,
-				Annotation::ExprVP(NeExpr<ModuleVarID>::create(
-							   RegisterExpr<ModuleVarID>::create(asize.getBits(), 1U),
-							   ConcreteExpr<ModuleVarID>::create(
-								   asize.getBits(), SVal(expected & mask)))
-							   .release())};
-		auto r = driver_->handleRead(nullptr, pos(tid), SVal(mem), ord, addr, asize, nullptr,
-					     annot, noDeps);
+		auto r = driver_->handleRead(dbg, pos(tid), SVal(mem), ord, addr, asize, nullptr,
+					     std::nullopt, noDeps);
 		const auto *v = unpack(tid, r, out);
 		if (!v)
 			return std::nullopt;
 		if ((v->get() & mask) == (expected & mask)) {
-			auto b = driver_->handleAssume(nullptr, pos(tid), AssumeType::User);
+			auto b = driver_->handleAssume(dbg, pos(tid), AssumeType::User);
 			if (unpack(tid, b, out)) {
 				t.state = Thread::Blocked;
+				t.blockKind = timed ? BlockKind::User : BlockKind::FutexWait;
 				out = Outcome::Gone;
 			}
 			return std::nullopt;
@@ -435,16 +777,7 @@ private:
 		return v->get() & mask;
 	}
 
-	auto perform(int tid) -> Outcome
-	{
-		auto out = performOp(tid);
-		auto &t = threads_[tid];
-		const auto op = DPOR_DESC_OP(t.desc);
-		t.tried = out == Outcome::Retry;
-		t.waiting = out == Outcome::Retry &&
-			    (op == DPOR_OP_MUTEX_LOCK || op == DPOR_OP_FUTEX_WAIT || op == DPOR_OP_LOAD);
-		return out;
-	}
+	auto perform(int tid) -> Outcome { return performOp(tid); }
 
 	auto performOp(int tid) -> Outcome
 	{
@@ -473,31 +806,38 @@ private:
 		if (isMemOp) {
 			if (size != 1 && size != 2 && size != 4 && size != 8)
 				return fail(std::format("unsupported access size {}", size));
-			addr = toSAddr(t.a, size);
+			bool oob = false;
+			addr = toSAddr(t.a, size, &oob);
+			if (oob) {
+				auto r = driver_->handleError(
+					dbgFor(t.desc), pos(tid),
+					std::format("Out-of-bounds memory access at 0x{:x} (size {})",
+						    t.a, size));
+				unpack(tid, r, out);
+				return Outcome::Abort;
+			}
 			if (!addr || !readGuest(t.a, size, &mem))
 				return fail(std::format("access outside the explored memory: 0x{:x}", t.a));
-
-			/* Uninstrumented code (a plain store, memcpy, libc) may have written this
-			 * location since we last saw it. GenMC learns of that as a non-atomic
-			 * store by this thread, whose value is whatever memory holds now. */
-			bool changed = false;
-			for (unsigned i = 0; i < size; i++) {
-				auto it = known_.find(t.a + i);
-				changed |= it != known_.end() && it->second != ((mem >> (8 * i)) & 0xff);
-			}
-			if (changed) {
-				auto r = driver_->handleNAStore(nullptr, pos(tid), *addr, ASize(size), noDeps);
-				if (!unpack(tid, r, out))
-					return out;
-			}
-			remember(t.a, size, mem);
 		}
 		const auto asize = ASize(size);
 		const auto ord = ordOf(t.desc);
+		const auto *dbg = dbgFor(t.desc);
 
 		switch (op) {
 		case DPOR_OP_LOAD: {
-			auto r = driver_->handleRead(nullptr, pos(tid), SVal(mem), ord, *addr, asize,
+			if (ord == MemOrdering::NotAtomic) {
+				const Event errPos = pos(tid).next();
+				auto r = driver_->handleNALoad(dbgForNa(tid), pos(tid), *addr,
+							       asize, noDeps);
+				if (!unpack(tid, r, out)) {
+					if (!errorReplay_ && out == Outcome::Abort)
+						lastNaErrLoc_ = {errPos, DPOR_DESC_LOC(t.desc)};
+					return out;
+				}
+				deliver(tid, mem & maskOf(size));
+				return Outcome::Resume;
+			}
+			auto r = driver_->handleRead(dbg, pos(tid), SVal(mem), ord, *addr, asize,
 						     nullptr, std::nullopt, noDeps);
 			const auto *v = unpack(tid, r, out);
 			if (!v)
@@ -507,16 +847,30 @@ private:
 			return Outcome::Resume;
 		}
 		case DPOR_OP_STORE: {
-			auto r = driver_->handleWrite(nullptr, pos(tid), SVal(mem), ord, *addr, asize,
+			if (ord == MemOrdering::NotAtomic) {
+				const Event errPos = pos(tid).next();
+				auto r = driver_->handleNAStore(dbgForNa(tid), pos(tid), *addr,
+								asize, noDeps);
+				if (!unpack(tid, r, out)) {
+					if (!errorReplay_ && out == Outcome::Abort)
+						lastNaErrLoc_ = {errPos, DPOR_DESC_LOC(t.desc)};
+					return out;
+				}
+				clearExecCoMax(*addr, asize);
+				store(t.a, size, t.b);
+				return Outcome::Resume;
+			}
+			auto r = driver_->handleWrite(dbg, pos(tid), SVal(mem), ord, *addr, asize,
 						      SVal(t.b), WriteAttr::None, noDeps);
-			if (!unpack(tid, r, out))
+			const auto *wasMax = unpack(tid, r, out);
+			if (!wasMax)
 				return out;
-			store(t.a, size, t.b);
+			storeCoherent(*addr, pos(tid), t.a, size, t.b);
 			return Outcome::Resume;
 		}
 		case DPOR_OP_RMW: {
 			const auto binop = static_cast<RMWBinOp>(DPOR_DESC_AUX(t.desc));
-			auto r = driver_->handleFaiRead(nullptr, pos(tid), SVal(mem), ord, *addr, asize,
+			auto r = driver_->handleFaiRead(dbg, pos(tid), SVal(mem), ord, *addr, asize,
 							binop, SVal(t.b), WriteAttr::None, nullptr,
 							std::nullopt, noDeps, noDeps);
 			const auto *v = unpack(tid, r, out);
@@ -524,11 +878,12 @@ private:
 				return out;
 			const auto old = *v;
 			const auto newVal = executeRMWBinOp(old, SVal(t.b), asize, binop);
-			auto w = driver_->handleFaiWrite(nullptr, pos(tid), SVal(mem), ord, *addr, asize,
+			auto w = driver_->handleFaiWrite(dbg, pos(tid), SVal(mem), ord, *addr, asize,
 							 newVal, WriteAttr::None, noDeps);
-			if (!unpack(tid, w, out))
+			const auto *wasMax = unpack(tid, w, out);
+			if (!wasMax)
 				return Outcome::Abort;
-			store(t.a, size, newVal.get());
+			storeCoherent(*addr, pos(tid), t.a, size, newVal.get());
 			deliver(tid, old.get() & maskOf(size));
 			return Outcome::Resume;
 		}
@@ -536,10 +891,8 @@ private:
 			const auto failOrd = DPOR_DESC_AUX(t.desc) == DPOR_ORD_PLAIN
 						     ? MemOrdering::Relaxed
 						     : static_cast<MemOrdering>(DPOR_DESC_AUX(t.desc));
-			/* A weak compare-and-swap is explored as a strong one: a spurious failure
-			 * only ever makes the program retry */
-			const bool weak = false;
-			auto r = driver_->handleCasRead(nullptr, pos(tid), SVal(mem), ord, failOrd, *addr,
+			const bool weak = DPOR_DESC_AUX2(t.desc) != 0;
+			auto r = driver_->handleCasRead(dbg, pos(tid), SVal(mem), ord, failOrd, *addr,
 							asize, SVal(t.b), SVal(t.c), WriteAttr::None, weak,
 							nullptr, std::nullopt, noDeps, noDeps);
 			const auto *v = unpack(tid, r, out);
@@ -547,19 +900,99 @@ private:
 				return out;
 			const auto res = *v;
 			if (res.success) {
-				auto w = driver_->handleCasWrite(nullptr, pos(tid), SVal(mem), ord, *addr,
+				auto w = driver_->handleCasWrite(dbg, pos(tid), SVal(mem), ord, *addr,
 								 asize, SVal(t.c), WriteAttr::None, noDeps);
-				if (!unpack(tid, w, out))
+				const auto *wasMax = unpack(tid, w, out);
+				if (!wasMax)
 					return Outcome::Abort;
-				store(t.a, size, t.c);
+				storeCoherent(*addr, pos(tid), t.a, size, t.c);
 			}
 			deliver(tid, res.val.get() & maskOf(size), res.success ? 1 : 0);
 			return Outcome::Resume;
 		}
+		case DPOR_OP_FENCE: {
+			auto r = driver_->handleFence(dbg, pos(tid), ord, noDeps);
+			return unpack(tid, r, out) ? Outcome::Resume : out;
+		}
+		case DPOR_OP_NA_LOAD:
+		case DPOR_OP_NA_STORE: {
+			if (t.b == 0)
+				return Outcome::Resume;
+			bool oob = false;
+			auto naAddr = toSAddr(t.a, t.b, &oob);
+			if (oob) {
+				auto r = driver_->handleError(
+					dbg, pos(tid),
+					std::format("Out-of-bounds memory access at 0x{:x} (size {})",
+						    t.a, t.b));
+				unpack(tid, r, out);
+				return Outcome::Abort;
+			}
+			if (!naAddr)
+				return fail(std::format("access outside the explored memory: 0x{:x}", t.a));
+			const Event errPos = pos(tid).next();
+			if (op == DPOR_OP_NA_LOAD) {
+				auto r = driver_->handleNALoad(dbgForNa(tid), pos(tid), *naAddr,
+							       ASize(t.b), noDeps);
+				if (!unpack(tid, r, out)) {
+					if (!errorReplay_ && out == Outcome::Abort)
+						lastNaErrLoc_ = {errPos, DPOR_DESC_LOC(t.desc)};
+					return out;
+				}
+				return Outcome::Resume;
+			}
+			auto r = driver_->handleNAStore(dbgForNa(tid), pos(tid), *naAddr, ASize(t.b),
+							noDeps);
+			if (!unpack(tid, r, out)) {
+				if (!errorReplay_ && out == Outcome::Abort)
+					lastNaErrLoc_ = {errPos, DPOR_DESC_LOC(t.desc)};
+				return out;
+			}
+			clearExecCoMax(*naAddr, ASize(t.b));
+			return Outcome::Resume;
+		}
+		case DPOR_OP_ALLOC: {
+			const unsigned flags = DPOR_DESC_AUX(t.desc);
+			const bool isHeap = (flags & DPOR_ALLOC_HEAP) != 0;
+			const auto sdur = isHeap ? StorageDuration::SD_Heap
+						 : StorageDuration::SD_Automatic;
+			const uint64_t sz = t.b ? t.b : 1;
+			const uint64_t align = (t.c && (t.c & (t.c - 1)) == 0) ? t.c : 16;
+			auto r = driver_->handleMalloc(dbg, pos(tid), ASize(sz), align, sdur,
+						       StorageType::ST_Volatile, AddressSpace::AS_User,
+						       nullptr, "", noDeps);
+			const auto *sv = unpack(tid, r, out);
+			if (!sv)
+				return out;
+			const SAddr base(sv->get());
+			allocs_[t.a] = {t.a, sz, base, isHeap};
+			if ((flags & DPOR_ALLOC_ZERO) != 0) {
+				auto zr = driver_->handleNAStore(nullptr, pos(tid), base, ASize(sz),
+								 noDeps);
+				if (!unpack(tid, zr, out))
+					return out;
+			}
+			return Outcome::Resume;
+		}
+		case DPOR_OP_FREE: {
+			if (t.a == 0)
+				return Outcome::Resume;
+			auto it = allocs_.find(t.a);
+			if (it == allocs_.end() || !it->second.isHeap) {
+				auto r = driver_->handleError(
+					dbg, pos(tid),
+					std::format("free() of invalid or non-heap pointer 0x{:x}",
+						    t.a));
+				unpack(tid, r, out);
+				return Outcome::Abort;
+			}
+			auto r = driver_->handleFree(dbg, pos(tid), it->second.base, noDeps);
+			return unpack(tid, r, out) ? Outcome::Resume : out;
+		}
 		case DPOR_OP_THREAD_CREATE: {
 			ThreadInfo info(-1, tid, static_cast<unsigned>(t.a), SVal(t.b),
 					std::format("thread@0x{:x}", t.a));
-			auto r = driver_->handleThreadCreate(nullptr, pos(tid), info, noDeps);
+			auto r = driver_->handleThreadCreate(dbg, pos(tid), info, noDeps);
 			const auto *child = unpack(tid, r, out);
 			if (!child)
 				return out;
@@ -570,7 +1003,7 @@ private:
 			return Outcome::Resume;
 		}
 		case DPOR_OP_THREAD_JOIN: {
-			auto r = driver_->handleThreadJoin(nullptr, pos(tid), static_cast<int>(t.a), noDeps);
+			auto r = driver_->handleThreadJoin(dbg, pos(tid), static_cast<int>(t.a), noDeps);
 			const auto *v = unpack(tid, r, out);
 			if (!v)
 				return out;
@@ -578,7 +1011,7 @@ private:
 			return Outcome::Resume;
 		}
 		case DPOR_OP_THREAD_FINISH: {
-			auto r = driver_->handleThreadFinish(nullptr, pos(tid), SVal(t.a));
+			auto r = driver_->handleThreadFinish(dbg, pos(tid), SVal(t.a));
 			if (!unpack(tid, r, out))
 				return out;
 			t.state = Thread::Finished;
@@ -586,106 +1019,147 @@ private:
 		}
 		case DPOR_OP_THREAD_KILL: {
 			boundHit_ = true; /* the only source of kills is the loop bound */
-			auto r = driver_->handleThreadKill(nullptr, pos(tid));
+			auto r = driver_->handleThreadKill(dbg, pos(tid));
 			if (!unpack(tid, r, out))
 				return out;
 			t.state = Thread::Finished;
 			return Outcome::Gone;
 		}
 		case DPOR_OP_ASSUME_FAIL: {
-			auto r = driver_->handleAssume(nullptr, pos(tid), static_cast<AssumeType>(t.a));
+			const bool phiSpin = (t.a == 3);
+			const auto atype = phiSpin ? AssumeType::Spinloop
+						   : static_cast<AssumeType>(t.a);
+			auto r = driver_->handleAssume(dbg, pos(tid), atype);
 			if (!unpack(tid, r, out))
 				return out;
 			t.state = Thread::Blocked; /* for the rest of this execution */
+			t.blockKind = phiSpin			       ? BlockKind::PhiSpinloop
+				      : atype == AssumeType::Spinloop ? BlockKind::Spinloop
+								      : BlockKind::User;
 			return Outcome::Gone;
 		}
 		case DPOR_OP_LOOP_BEGIN: {
-			auto r = driver_->handleLoopBegin(nullptr, pos(tid));
+			auto r = driver_->handleLoopBegin(dbg, pos(tid));
 			return unpack(tid, r, out) ? Outcome::Resume : out;
 		}
 		case DPOR_OP_SPIN_START: {
-			auto r = driver_->handleSpinStart(nullptr, pos(tid));
-			return unpack(tid, r, out) ? Outcome::Resume : out;
+			auto r = driver_->handleSpinStart(dbg, pos(tid));
+			if (!unpack(tid, r, out))
+				return out;
+			if (driver_->isBlockedAt(pos(tid))) {
+				t.state = Thread::Blocked;
+				t.blockKind = BlockKind::Spinloop;
+				return Outcome::Gone;
+			}
+			return Outcome::Resume;
 		}
 		case DPOR_OP_FAI_ZNE_SPIN_END: {
-			auto r = driver_->handleFaiZNESpinEnd(nullptr, pos(tid));
-			return unpack(tid, r, out) ? Outcome::Resume : out;
+			auto r = driver_->handleFaiZNESpinEnd(dbg, pos(tid));
+			if (!unpack(tid, r, out))
+				return out;
+			if (driver_->isBlockedAt(pos(tid))) {
+				t.state = Thread::Blocked;
+				t.blockKind = BlockKind::FaiZNE;
+				t.canUnblock = true;
+				return Outcome::Gone;
+			}
+			return Outcome::Resume;
 		}
 		case DPOR_OP_LOCK_ZNE_SPIN_END: {
-			auto r = driver_->handleLockZNESpinEnd(nullptr, pos(tid));
-			return unpack(tid, r, out) ? Outcome::Resume : out;
+			auto r = driver_->handleLockZNESpinEnd(dbg, pos(tid));
+			if (!unpack(tid, r, out))
+				return out;
+			if (driver_->isBlockedAt(pos(tid))) {
+				t.state = Thread::Blocked;
+				t.blockKind = BlockKind::LockZNE;
+				return Outcome::Gone;
+			}
+			return Outcome::Resume;
 		}
 		case DPOR_OP_MUTEX_INIT:
 		case DPOR_OP_MUTEX_DESTROY: {
 			/* As in GenMC's frontend: a plain write of 0 (init) or -1 (destroy) */
-			auto r = driver_->handleNAStore(nullptr, pos(tid), *addr, asize, noDeps);
+			auto r = driver_->handleNAStore(dbgForNa(tid), pos(tid), *addr, asize, noDeps);
 			if (!unpack(tid, r, out))
 				return out;
 			uint32_t v = op == DPOR_OP_MUTEX_INIT ? 0U : ~0U;
-			if (dethv_write_virt(vm_, t.a, &v, sizeof(v)) != 0)
-				return fail("cannot write mutex state");
+			clearExecCoMax(*addr, asize);
+			store(t.a, sizeof(v), v);
 			deliver(tid, 0);
 			return Outcome::Resume;
 		}
 		case DPOR_OP_MUTEX_LOCK: {
-			auto r = driver_->handleLockCasRead(nullptr, pos(tid), SVal(mem), *addr, asize,
+			auto r = driver_->handleLockCasRead(dbg, pos(tid), SVal(mem), *addr, asize,
 							    lockAnnotation(), noDeps);
 			const auto *v = unpack(tid, r, out);
 			if (!v)
 				return out;
 			if (v->get() != 0) {
-				/* Taken, and GenMC did not block the read itself */
-				auto b = driver_->handleAssume(nullptr, pos(tid), AssumeType::Spinloop);
+				/* Taken, and GenMC did not block the read itself (e.g. --no-lock-opt) */
+				auto b = driver_->handleAssume(dbg, pos(tid), AssumeType::User);
 				if (!unpack(tid, b, out))
 					return out;
 				t.state = Thread::Blocked;
+				t.blockKind = BlockKind::MutexLock;
 				return Outcome::Gone;
 			}
-			auto w = driver_->handleLockCasWrite(nullptr, pos(tid), *addr, asize, noDeps);
-			if (!unpack(tid, w, out))
+			auto w = driver_->handleLockCasWrite(dbg, pos(tid), *addr, asize, noDeps);
+			const auto *wasMax = unpack(tid, w, out);
+			if (!wasMax)
 				return Outcome::Abort;
-			store(t.a, size, 1);
+			storeCoherent(*addr, pos(tid), t.a, size, 1);
 			deliver(tid, 0);
 			return Outcome::Resume;
 		}
 		case DPOR_OP_MUTEX_TRYLOCK: {
-			auto r = driver_->handleTrylockCasRead(nullptr, pos(tid), SVal(mem), *addr, asize,
+			auto r = driver_->handleTrylockCasRead(dbg, pos(tid), SVal(mem), *addr, asize,
 							       std::nullopt, noDeps);
 			const auto *v = unpack(tid, r, out);
 			if (!v)
 				return out;
 			const bool acquired = v->get() == 0;
 			if (acquired) {
-				auto w = driver_->handleTrylockCasWrite(nullptr, pos(tid), *addr, asize,
+				auto w = driver_->handleTrylockCasWrite(dbg, pos(tid), *addr, asize,
 									noDeps);
-				if (!unpack(tid, w, out))
+				const auto *wasMax = unpack(tid, w, out);
+				if (!wasMax)
 					return Outcome::Abort;
-				store(t.a, size, 1);
+				storeCoherent(*addr, pos(tid), t.a, size, 1);
 			}
 			deliver(tid, acquired ? 0 : 1);
 			return Outcome::Resume;
 		}
 		case DPOR_OP_MUTEX_UNLOCK: {
-			auto r = driver_->handleUnlockWrite(nullptr, pos(tid), SVal(mem),
+			auto r = driver_->handleUnlockWrite(dbg, pos(tid), SVal(mem),
 							    MemOrdering::Release, *addr, asize, SVal(0),
 							    WriteAttr::None, noDeps);
-			if (!unpack(tid, r, out))
+			const auto *wasMax = unpack(tid, r, out);
+			if (!wasMax)
 				return out;
-			store(t.a, size, 0);
+			storeCoherent(*addr, pos(tid), t.a, size, 0);
 			deliver(tid, 0);
 			return Outcome::Resume;
 		}
 		case DPOR_OP_FUTEX_WAIT: {
-			if (!performWaitingRead(tid, *addr, asize, ord, mem, t.b, out))
+			const bool timed = (DPOR_DESC_AUX(t.desc) & DPOR_FUTEX_TIMED) != 0;
+			if (!performWaitingRead(tid, *addr, asize, ord, mem, t.b, timed, dbg, out))
 				return out;
 			deliver(tid, 0);
+			return Outcome::Resume;
+		}
+		case DPOR_OP_OPTIONAL: {
+			auto r = driver_->handleOptional(dbg, pos(tid));
+			const auto *expanded = unpack(tid, r, out);
+			if (!expanded)
+				return out;
+			deliver(tid, *expanded ? 1 : 0);
 			return Outcome::Resume;
 		}
 		case DPOR_OP_ERROR: {
 			std::string msg(t.b < 1024 ? t.b : 1024, '\0');
 			if (!msg.empty() && dethv_read_virt(vm_, t.a, msg.data(), msg.size()) != 0)
 				msg = "(unreadable message)";
-			auto r = driver_->handleError(nullptr, pos(tid), msg);
+			auto r = driver_->handleError(dbg, pos(tid), msg);
 			unpack(tid, r, out);
 			return Outcome::Abort;
 		}
@@ -696,12 +1170,18 @@ private:
 
 	const Options &opts_;
 	dethv_vm_t *vm_;
-	GenMCDriver *driver_;
+	DetHVDriver *driver_ = nullptr;
 
 	bool inited_ = false;
+	struct dpor_init initCfg_{};
 	uint64_t slotsVa_ = 0;
+	uint64_t arenaStart_ = 0, arenaSize_ = 0;
 	std::vector<Region> regions_;
+	std::map<uint64_t, DynAlloc> allocs_;
+	std::vector<GenMCDriver::EventDbgInfo> locs_;
 
+	bool errorReplay_ = false;
+	std::optional<std::pair<Event, uint32_t>> lastNaErrLoc_;
 	std::vector<Thread> threads_;
 	std::vector<Action> actions_; /* GenMC's view: next action kind + last event, per thread */
 	int cur_ = 0;
@@ -710,7 +1190,7 @@ private:
 	uint64_t eventsThisRun_ = 0;
 	bool boundHit_ = false; /* a thread was stopped at the loop bound in this run */
 	std::string internalError_;
-	std::unordered_map<uint64_t, uint8_t> known_; /* guest memory bytes as we last saw them */
+	std::unordered_map<SAddr, CoEntry> execCoMax_; /* co-latest write executed so far per loc */
 };
 
 void usage(const char *argv0)
@@ -721,12 +1201,16 @@ void usage(const char *argv0)
 		     "  --keep-going              Do not stop at the first failing execution\n"
 		     "  --print-graphs            Print the execution graph of every complete execution\n"
 		     "  --print-blocked           Print the graphs of blocked executions as well\n"
+		     "  --print-error-trace       Print causal source trace on error\n"
 		     "  --print-outcomes          Histogram of the program's stdout over all complete executions\n"
 		     "  --show-output             Pass the guest's stdout/stderr through\n"
 		     "  --trace                   Log every event as it is added to the graph\n"
 		     "  --max-runs <N>            Stop after N guest runs\n"
 		     "  --max-events <N>          Give up when one run issues more than N events (default 20000)\n"
 		     "  --no-lock-opt             Do not annotate lock acquisitions (more blocked runs)\n"
+		     "  --no-liveness             Do not report non-terminating spinloops\n"
+		     "  --expect-panic            Treat Rust panic (SIGABRT) as expected (for #[should_panic])\n"
+		     "  --expect-panic-msg <str>  Require panic stderr to contain <str> (implies --expect-panic)\n"
 		     "  --ram <MiB>               Guest RAM (default 256)\n",
 		     argv0);
 }
@@ -755,6 +1239,8 @@ auto parseArgs(int argc, char **argv) -> Options
 			o.printGraphs = true;
 		} else if (a == "--print-blocked") {
 			o.printBlocked = true;
+		} else if (a == "--print-error-trace") {
+			o.printErrorTrace = true;
 		} else if (a == "--show-output") {
 			o.showOutput = true;
 		} else if (a == "--print-outcomes") {
@@ -763,6 +1249,13 @@ auto parseArgs(int argc, char **argv) -> Options
 			o.trace = true;
 		} else if (a == "--no-lock-opt") {
 			o.lockOpt = false;
+		} else if (a == "--no-liveness") {
+			o.liveness = false;
+		} else if (a == "--expect-panic") {
+			o.expectPanic = true;
+		} else if (a == "--expect-panic-msg" && i + 1 < argc) {
+			o.expectPanic = true;
+			o.expectPanicMsg = argv[++i];
 		} else if (a == "--max-events" && i + 1 < argc) {
 			o.maxEvents = std::strtoull(argv[++i], nullptr, 0);
 		} else if (a == "--max-runs" && i + 1 < argc) {
@@ -811,17 +1304,26 @@ auto stdoutOf(dethv_vm_t *vm) -> std::string
 	return {reinterpret_cast<const char *>(buf), buf ? len : 0};
 }
 
-/* Why the guest stopped by itself; nullopt for a clean exit */
-auto describeStop(dethv_vm_t *vm, const dethv_run_result_t &res) -> std::optional<std::string>
+/* Why the guest stopped by itself; nullopt for a clean exit (or expected Rust panic) */
+auto describeStop(dethv_vm_t *vm, const dethv_run_result_t &res, const Options &opts)
+	-> std::optional<std::string>
 {
 	if (res.reason == DETHV_STOP_EXITED && res.exit_code == 0)
 		return std::nullopt;
+
+	auto err = stderrOf(vm);
+	if (opts.expectPanic && res.reason == DETHV_STOP_CRASH_ABRT &&
+	    err.find("panicked at") != std::string::npos) {
+		if (opts.expectPanicMsg.empty() || err.find(opts.expectPanicMsg) != std::string::npos)
+			return std::nullopt;
+		return std::format("panic message did not contain expected '{}': {}",
+				   opts.expectPanicMsg, err);
+	}
 
 	std::string what = res.reason == DETHV_STOP_EXITED
 				   ? std::format("guest exited with status {}", res.exit_code)
 				   : std::format("guest stopped with {} at rip 0x{:x}",
 						 dethv_stop_reason_str(res.reason), res.fault_rip);
-	auto err = stderrOf(vm);
 	if (!err.empty())
 		what += ": " + err;
 	return what;
@@ -832,30 +1334,6 @@ auto describeStop(dethv_vm_t *vm, const dethv_run_result_t &res) -> std::optiona
 auto main(int argc, char **argv) -> int
 {
 	auto opts = parseArgs(argc, argv);
-
-	/* GenMC */
-	Config conf;
-	conf.mode = ExplorationMode::verify;
-	conf.model = opts.model;
-	conf.isDepTrackingModel = isDepTracking(opts.model);
-	conf.schedulePolicy = SchedulePolicy::WF;
-	conf.ipr = opts.lockOpt;
-	conf.disableBAM = true;
-	conf.instructionCaching = false;
-	conf.printExecGraphs = opts.printGraphs;
-	conf.printBlockedExecs = opts.printBlocked;
-	conf.warnOnGraphSize = 1U << 30;
-	conf.maxExtSize = std::numeric_limits<unsigned int>::max();
-	std::vector<std::string> warnings;
-	auto status = conf.validate(warnings);
-	for (const auto &w : warnings)
-		std::fprintf(stderr, "[dethv-dpor] warning: %s\n", w.c_str());
-	if (auto *errs = std::get_if<ConfigErrorList>(&status)) {
-		for (const auto &e : *errs)
-			std::fprintf(stderr, "[dethv-dpor] config error: %s\n", e.c_str());
-		return 2;
-	}
-	auto driver = GenMCDriver::create(std::make_shared<const Config>(conf));
 
 	/* DetHV: one guest thread, never preempted */
 	dethv_config_t cfg;
@@ -874,7 +1352,7 @@ auto main(int argc, char **argv) -> int
 			   opts.guestArgv.data(), guestEnv) < 0)
 		fatal("cannot load " + opts.guest);
 
-	Explorer ex(opts, vm, driver.get());
+	Explorer ex(opts, vm);
 	dethv_set_hypercall_cb(vm, Explorer::onHypercall, &ex);
 	dethv_set_snapshot_on_hc(vm, true);
 
@@ -883,7 +1361,7 @@ auto main(int argc, char **argv) -> int
 	ex.startExecution();
 	dethv_run(vm, &res);
 	if (res.reason != DETHV_STOP_SNAPSHOT || !ex.initialised()) {
-		auto why = describeStop(vm, res);
+		auto why = describeStop(vm, res, opts);
 		fatal(std::format("the guest did not reach the DPOR snapshot point ({}); was it built "
 				  "with dpor-cc?",
 				  why ? *why : "clean exit"));
@@ -891,6 +1369,34 @@ auto main(int argc, char **argv) -> int
 	auto *snap = dethv_snapshot_take(vm);
 	if (!snap)
 		fatal("cannot take the snapshot");
+
+	/* GenMC (configured after DPOR_HC_INIT so guest mode flags are known) */
+	Config conf;
+	conf.mode = ExplorationMode::verify;
+	conf.model = opts.model;
+	conf.isDepTrackingModel = isDepTracking(opts.model);
+	conf.schedulePolicy = SchedulePolicy::WF;
+	conf.ipr = opts.lockOpt;
+	conf.disableBAM = true;
+	conf.instructionCaching = false;
+	conf.disableInitializationChecks =
+		(ex.initFlags() & (DPOR_INIT_FLAG_NO_NA | DPOR_INIT_FLAG_NO_UNINIT)) != 0;
+	conf.printExecGraphs = opts.printGraphs;
+	conf.printBlockedExecs = opts.printBlocked;
+	conf.printErrorTrace = opts.printErrorTrace;
+	conf.warnOnGraphSize = 1U << 30;
+	conf.maxExtSize = std::numeric_limits<unsigned int>::max();
+	std::vector<std::string> warnings;
+	auto status = conf.validate(warnings);
+	for (const auto &w : warnings)
+		std::fprintf(stderr, "[dethv-dpor] warning: %s\n", w.c_str());
+	if (auto *errs = std::get_if<ConfigErrorList>(&status)) {
+		for (const auto &e : *errs)
+			std::fprintf(stderr, "[dethv-dpor] config error: %s\n", e.c_str());
+		return 2;
+	}
+	auto driver = std::make_unique<DetHVDriver>(std::make_shared<const Config>(conf));
+	ex.attachDriver(driver.get());
 
 	const auto t0 = std::chrono::steady_clock::now();
 	uint64_t runs = 0, replays = 0, events = 0, maxEvents = 0, dirtyPages = 0, failedRuns = 0;
@@ -903,7 +1409,7 @@ auto main(int argc, char **argv) -> int
 	do {
 		const bool errorReplay = driver->handleExecutionStart();
 		replays += errorReplay ? 1 : 0;
-		ex.startExecution();
+		ex.startExecution(errorReplay);
 		if (dethv_snapshot_restore(vm, snap) < 0)
 			fatal("snapshot restore failed");
 		if (opts.trace)
@@ -914,18 +1420,14 @@ auto main(int argc, char **argv) -> int
 		dirtyPages += res.dirty_pages;
 
 		if (res.reason == DETHV_STOP_HYPERCALL) {
-			/* ended by GenMC: complete, blocked, or error */
-			if (auto dl = ex.deadlocked(); dl && !errorReplay) {
-				++failedRuns;
-				++failures[*dl];
-				deadlock = !opts.keepGoing;
-			}
+			/* ended by GenMC: complete, blocked, or error (deadlock checked after
+			 * handleExecutionEnd() so moot executions are excluded) */
 		} else if (res.reason == DETHV_STOP_EXITED || res.reason == DETHV_STOP_CRASH_SEGV ||
 			   res.reason == DETHV_STOP_CRASH_ILL || res.reason == DETHV_STOP_CRASH_FPE ||
 			   res.reason == DETHV_STOP_CRASH_ABRT || res.reason == DETHV_STOP_CRASH_BUS ||
 			   res.reason == DETHV_STOP_CRASH_TRAP) {
-			auto failure = describeStop(vm, res);
-			if (failure) {
+			auto failure = describeStop(vm, res, opts);
+			if (failure && !errorReplay) {
 				++failedRuns;
 				++failures[*failure];
 			}
@@ -942,9 +1444,18 @@ auto main(int argc, char **argv) -> int
 		maxThreads = std::max(maxThreads, ex.numThreads());
 
 		const auto completeBefore = driver->getResult().explored;
+		const auto blockedBefore = driver->getResult().exploredBlocked;
 		driver->handleExecutionEnd();
 		if (opts.outcomes && driver->getResult().explored > completeBefore)
 			++outcomes[stdoutOf(vm)];
+		if (res.reason == DETHV_STOP_HYPERCALL && !errorReplay && !driver->getResult().status &&
+		    driver->getResult().exploredBlocked > blockedBefore) {
+			if (auto dl = ex.deadlocked()) {
+				++failedRuns;
+				++failures[*dl];
+				deadlock = !opts.keepGoing;
+			}
+		}
 		if (!internal.empty() || deadlock || (opts.maxRuns && runs >= opts.maxRuns))
 			break;
 	} while (!driver->done());

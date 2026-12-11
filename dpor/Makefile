@@ -46,7 +46,7 @@ $(BUILD):
 #  - genmc-llvm23: a few one-line fixes so that GenMC v0.20.0 compiles against LLVM 23
 #  - genmc-spin-assume-loop-size: the spin-loop pass enumerates all paths through a loop;
 #    skip loops too large for that, which whole Rust programs contain
-GENMC_PATCHES := $(abspath patches/genmc-llvm23.patch patches/genmc-spin-assume-loop-size.patch)
+GENMC_PATCHES := $(abspath patches/genmc-llvm23.patch patches/genmc-spin-assume-loop-size.patch patches/genmc-na-error-replay.patch patches/genmc-weak-cas-backward-revisit.patch)
 $(BUILD)/.genmc-patched: $(GENMC_PATCHES) | $(BUILD)
 	for p in $(GENMC_PATCHES); do \
 		git -C $(GENMC_SRC) apply --reverse --check $$p 2>/dev/null || \

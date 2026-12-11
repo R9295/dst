@@ -8,9 +8,12 @@
 #include <llvm/IR/IntrinsicsX86.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Demangle/Demangle.h>
+#include <map>
 #include <set>
+#include <tuple>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -33,13 +36,17 @@ namespace {
 
 /*
  * Rust mode. The module is a `cargo test` crate linked with the Rust standard library.
- *  - only atomic accesses are explored: Rust code cannot share plain memory between
- *    threads without a data race, which is undefined behaviour anyway
+ *  - atomic accesses and (unless -dpor-skip-na is given) non-atomic accesses are explored
+ *    so both concurrency bugs and unsafe/UnsafeCell data races are caught
  *  - each #[test] function becomes an entry the runtime can select by name
  *  - the libc calls the standard library builds threads, locks and the heap on are
  *    redirected to the runtime
  */
 cl::opt<bool> rustMode("dpor-rust", cl::desc("Instrument a Rust test crate"), cl::init(false));
+cl::opt<bool> skipNa(
+	"dpor-skip-na",
+	cl::desc("Rust: skip non-atomic load/store instrumentation (disables UnsafeCell race detection)"),
+	cl::init(false));
 cl::opt<bool> skipStdInternals(
 	"dpor-skip-std-internals",
 	cl::desc("Rust: do not explore the standard library's own thread bookkeeping"),
@@ -109,46 +116,251 @@ auto where(const Instruction &I) -> std::string
 	return s;
 }
 
+/*
+ * True iff a thread-local GlobalVariable's address may escape (be stored to memory,
+ * passed to a capturing call, returned, or placed in a global initializer). If so,
+ * another thread can access it through the escaped pointer, so accesses to this TLS
+ * variable must be explored rather than treated as thread-local.
+ */
+auto tlsGlobalMayEscape(const GlobalVariable &G) -> bool
+{
+	SmallVector<const Use *, 16> work;
+	SmallPtrSet<const Use *, 32> visited;
+	auto enqueue = [&](const Value *V) {
+		for (const Use &U : V->uses())
+			if (visited.insert(&U).second)
+				work.push_back(&U);
+	};
+	enqueue(&G);
+	while (!work.empty()) {
+		if (visited.size() > 256)
+			return true; /* conservative cap */
+		const Use *U = work.pop_back_val();
+		const User *user = U->getUser();
+		if (const auto *ii = dyn_cast<IntrinsicInst>(user)) {
+			if (ii->getIntrinsicID() == Intrinsic::threadlocal_address) {
+				if (PointerMayBeCaptured(ii, /*ReturnCaptures=*/true))
+					return true;
+				continue;
+			}
+			if (ii->isLifetimeStartOrEnd() || isa<MemIntrinsic>(ii) ||
+			    ii->isAssumeLikeIntrinsic())
+				continue;
+		}
+		if (isa<LoadInst>(user) || isa<ICmpInst>(user))
+			continue;
+		if (isa<StoreInst>(user)) {
+			if (U->getOperandNo() != StoreInst::getPointerOperandIndex())
+				return true;
+			continue;
+		}
+		if (isa<AtomicRMWInst>(user)) {
+			if (U->getOperandNo() != AtomicRMWInst::getPointerOperandIndex())
+				return true;
+			continue;
+		}
+		if (isa<AtomicCmpXchgInst>(user)) {
+			if (U->getOperandNo() != AtomicCmpXchgInst::getPointerOperandIndex())
+				return true;
+			continue;
+		}
+		if (isa<GetElementPtrInst>(user) || isa<BitCastInst>(user) ||
+		    isa<AddrSpaceCastInst>(user) || isa<PHINode>(user) || isa<SelectInst>(user)) {
+			enqueue(user);
+			continue;
+		}
+		if (const auto *ce = dyn_cast<ConstantExpr>(user)) {
+			if (ce->getOpcode() == Instruction::GetElementPtr ||
+			    ce->getOpcode() == Instruction::BitCast ||
+			    ce->getOpcode() == Instruction::AddrSpaceCast) {
+				enqueue(ce);
+				continue;
+			}
+			return true;
+		}
+		if (const auto *cb = dyn_cast<CallBase>(user)) {
+			if (cb->isDataOperand(U) && cb->doesNotCapture(cb->getDataOperandNo(U)))
+				continue;
+			return true;
+		}
+		return true;
+	}
+	return false;
+}
+
 class Instrumenter {
 public:
 	Instrumenter(Module &M, DporStats &stats)
 		: M_(M), DL_(M.getDataLayout()), stats_(stats), ctx_(M.getContext())
 	{
+		for (const auto &G : M.globals())
+			if (G.isThreadLocal() && tlsGlobalMayEscape(G))
+				escapingTLS_.insert(&G);
+
 		auto *i64 = Type::getInt64Ty(ctx_);
 		auto *i32 = Type::getInt32Ty(ctx_);
 		auto *ptr = PointerType::getUnqual(ctx_);
 		auto *vd = Type::getVoidTy(ctx_);
 		casRetTy_ = StructType::get(i64, i64);
 
-		load_ = M.getOrInsertFunction("__dpor_load", FunctionType::get(i64, {ptr, i32}, false));
+		load_ = M.getOrInsertFunction("__dpor_load",
+					      FunctionType::get(i64, {ptr, i32, i32}, false));
 		store_ = M.getOrInsertFunction("__dpor_store",
-					       FunctionType::get(vd, {ptr, i64, i32}, false));
+					       FunctionType::get(vd, {ptr, i64, i32, i32}, false));
+		naLoad_ = M.getOrInsertFunction("__dpor_na_load",
+						FunctionType::get(vd, {ptr, i64, i32}, false));
+		naStore_ = M.getOrInsertFunction("__dpor_na_store",
+						 FunctionType::get(vd, {ptr, i64, i32}, false));
 		rmw_ = M.getOrInsertFunction("__dpor_rmw",
-					     FunctionType::get(i64, {ptr, i64, i32}, false));
-		cas_ = M.getOrInsertFunction("__dpor_cas",
-					     FunctionType::get(casRetTy_, {ptr, i64, i64, i32}, false));
+					     FunctionType::get(i64, {ptr, i64, i32, i32}, false));
+		cas_ = M.getOrInsertFunction(
+			"__dpor_cas", FunctionType::get(casRetTy_, {ptr, i64, i64, i32, i32}, false));
+		fence_ = M.getOrInsertFunction("__dpor_fence",
+					       FunctionType::get(vd, {i32, i32}, false));
 		alloc_ = M.getOrInsertFunction("__dpor_alloc",
-					       FunctionType::get(ptr, {i64, i64}, false));
+					       FunctionType::get(ptr, {i64, i64, i32}, false));
+		setLoc_ = M.getOrInsertFunction("__dpor_set_loc", FunctionType::get(vd, {i32}, false));
+	}
+
+	void emitLocTable()
+	{
+		if (locs_.empty())
+			return;
+		auto *ptr = PointerType::getUnqual(ctx_);
+		auto *i32 = Type::getInt32Ty(ctx_);
+		auto *locTy = StructType::get(ctx_, {ptr, ptr, i32, i32});
+
+		std::map<std::string, Constant *> strCache;
+		auto internStr = [&](const std::string &s) -> Constant * {
+			if (s.empty())
+				return ConstantPointerNull::get(ptr);
+			auto [it, ins] = strCache.emplace(s, nullptr);
+			if (ins) {
+				auto *arr = ConstantDataArray::getString(ctx_, s, /*AddNull=*/true);
+				auto *gv = new GlobalVariable(M_, arr->getType(), true,
+							      GlobalValue::PrivateLinkage, arr,
+							      ".dpor.str");
+				gv->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+				it->second = gv;
+			}
+			return it->second;
+		};
+
+		SmallVector<Constant *, 64> rows;
+		rows.reserve(locs_.size());
+		for (const auto &[file, func, line] : locs_) {
+			rows.push_back(ConstantStruct::get(
+				locTy, {internStr(file), internStr(func),
+					ConstantInt::get(i32, line), ConstantInt::get(i32, 0)}));
+		}
+		auto *arrTy = ArrayType::get(locTy, rows.size());
+		new GlobalVariable(M_, arrTy, true, GlobalValue::ExternalLinkage,
+				   ConstantArray::get(arrTy, rows), "__dpor_locs");
+		new GlobalVariable(M_, i32, true, GlobalValue::ExternalLinkage,
+				   ConstantInt::get(i32, static_cast<uint32_t>(rows.size())),
+				   "__dpor_num_locs");
 	}
 
 	void run(Function &F)
 	{
+		strengthenWeakCASRetryLoops(F);
 		moveEscapingAllocas(F);
 
+		const bool instrumentNA = !rustMode || !skipNa;
 		SmallVector<Instruction *, 32> work;
+		SmallPtrSet<const Instruction *, 32> uninstrumentedStores;
 		for (auto &I : instructions(F)) {
-			if (rustMode && ((isa<LoadInst>(I) && !cast<LoadInst>(I).isAtomic()) ||
-					 (isa<StoreInst>(I) && !cast<StoreInst>(I).isAtomic())))
+			if (!instrumentNA && ((isa<LoadInst>(I) && !cast<LoadInst>(I).isAtomic()) ||
+					      (isa<StoreInst>(I) && !cast<StoreInst>(I).isAtomic()) ||
+					      isa<MemIntrinsic>(I))) {
+				if (isa<StoreInst>(I) || isa<MemTransferInst>(I) || isa<MemSetInst>(I))
+					uninstrumentedStores.insert(&I);
 				continue; /* plain accesses run natively */
+			}
 			if (isa<LoadInst>(I) || isa<StoreInst>(I) || isa<AtomicRMWInst>(I) ||
-			    isa<AtomicCmpXchgInst>(I))
+			    isa<AtomicCmpXchgInst>(I) || isa<FenceInst>(I) || isa<MemTransferInst>(I) ||
+			    isa<MemSetInst>(I))
 				work.push_back(&I);
 		}
 		for (auto *I : work)
-			rewrite(*I);
+			rewrite(*I, uninstrumentedStores);
+		annotateSyncCalls(F);
+		stripUnsoundDSA(F, uninstrumentedStores);
 	}
 
 private:
+	auto locIdOf(const Instruction &I) -> uint32_t
+	{
+		const DILocation *loc = I.getDebugLoc().get();
+		if (!loc)
+			return 0;
+		/* Walk past inlined GenMC C headers and Rust std/core wrapper frames to report
+		 * the caller's source line when available. */
+		auto isWrapperFile = [](StringRef f) {
+			return f.contains("runtime-include/") || f.contains("/rustc/") ||
+			       f.contains("library/core/") || f.contains("library/std/") ||
+			       f.contains("library/alloc/");
+		};
+		const DILocation *cur = loc;
+		while (cur && isWrapperFile(cur->getFilename()) && cur->getInlinedAt())
+			cur = cur->getInlinedAt();
+		if (cur && cur->getLine() != 0 && !cur->getFilename().empty())
+			loc = cur;
+		if (loc->getLine() == 0)
+			return 0;
+		std::string file = loc->getFilename().str();
+		if (file.empty())
+			return 0;
+		std::string func;
+		if (auto *sp = dyn_cast_or_null<DISubprogram>(loc->getScope()->getSubprogram()))
+			func = sp->getName().str();
+		if (func.empty())
+			func = llvm::demangle(I.getFunction()->getName().str());
+		uint32_t line = loc->getLine();
+		auto key = std::make_tuple(file, func, line);
+		auto [it, ins] = locMap_.emplace(std::move(key), 0);
+		if (ins) {
+			if (locs_.size() >= 0xffffffU) {
+				locMap_.erase(it);
+				return 0;
+			}
+			locs_.push_back(it->first);
+			it->second = static_cast<uint32_t>(locs_.size());
+		}
+		return it->second;
+	}
+
+	/* Attach source location before sync/alloc/thread runtime calls that keep standard ABI. */
+	void annotateSyncCalls(Function &F)
+	{
+		SmallVector<CallInst *, 16> calls;
+		for (auto &I : instructions(F)) {
+			auto *ci = dyn_cast<CallInst>(&I);
+			if (!ci)
+				continue;
+			auto *callee = ci->getCalledFunction();
+			if (!callee)
+				continue;
+			auto n = callee->getName();
+			if (n == "__VERIFIER_malloc" || n == "__VERIFIER_malloc_aligned" ||
+			    n == "__VERIFIER_free" || n == "__VERIFIER_mutex_init" ||
+			    n == "__VERIFIER_mutex_lock" || n == "__VERIFIER_mutex_trylock" ||
+			    n == "__VERIFIER_mutex_unlock" || n == "__VERIFIER_mutex_destroy" ||
+			    n == "__VERIFIER_thread_create" || n == "__VERIFIER_thread_join" ||
+			    n == "__VERIFIER_thread_exit" || n == "__dpor_malloc" ||
+			    n == "__dpor_calloc" || n == "__dpor_realloc" || n == "__dpor_free" ||
+			    n == "__dpor_posix_memalign" || n == "__dpor_aligned_alloc" ||
+			    n == "__dpor_pthread_create" || n == "__dpor_pthread_join" ||
+			    n == "__dpor_futex_mutex_lock" || n == "__dpor_syscall")
+				calls.push_back(ci);
+		}
+		for (auto *ci : calls) {
+			if (uint32_t loc = locIdOf(*ci)) {
+				IRBuilder<> B(ci);
+				B.CreateCall(setLoc_, {B.getInt32(loc)});
+			}
+		}
+	}
 	/* The size of a value in memory if the runtime can carry it in 64 bits, else 0 */
 	auto carriedSize(Type *ty) const -> unsigned
 	{
@@ -185,10 +397,371 @@ private:
 		if (isa<AllocaInst>(obj))
 			return true; /* escaping ones were moved to the arena beforehand */
 		if (const auto *gv = dyn_cast<GlobalVariable>(obj))
-			return gv->isThreadLocal() || gv->isConstant();
-		if (const auto *ii = dyn_cast<IntrinsicInst>(obj))
-			return ii->getIntrinsicID() == Intrinsic::threadlocal_address;
+			return gv->isConstant() ||
+			       (gv->isThreadLocal() && !escapingTLS_.contains(gv));
+		if (const auto *ii = dyn_cast<IntrinsicInst>(obj)) {
+			if (ii->getIntrinsicID() == Intrinsic::threadlocal_address) {
+				const auto *gv = dyn_cast<GlobalVariable>(
+					ii->getArgOperand(0)->stripPointerCasts());
+				return gv && !escapingTLS_.contains(gv);
+			}
+		}
 		return false;
+	}
+
+	/*
+	 * Strengthen `cmpxchg weak` to strong when it sits inside a pure retry loop where
+	 * a spurious failure (returning old == cmp, ok == false) performs no observable side
+	 * effects, cannot exit the loop, and returns to the loop header in the exact same
+	 * observable state (including pure-local backoff loops). Without this, GenMC's
+	 * WeakCasFailureRevisit explores an unbounded tree of 1, 2, 3, ... consecutive
+	 * spurious failures on Rust std's `Once::call`, `RwLock`, `fetch_update`, etc.
+	 * Weak CASes outside retry loops or in bounded retry loops stay weak.
+	 */
+	void strengthenWeakCASRetryLoops(Function &F)
+	{
+		SmallVector<AtomicCmpXchgInst *, 4> weakCases;
+		for (auto &I : instructions(F))
+			if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&I); cx && cx->isWeak())
+				weakCases.push_back(cx);
+		if (weakCases.empty())
+			return;
+
+		DominatorTree DT(F);
+		LoopInfo LI(DT);
+
+		auto isTrivialEffectFree = [&](const Instruction &I) -> bool {
+			if (isa<StoreInst>(I) || isa<AtomicRMWInst>(I) ||
+			    isa<AtomicCmpXchgInst>(I) || isa<FenceInst>(I) || isa<MemIntrinsic>(I))
+				return false;
+			if (const auto *li = dyn_cast<LoadInst>(&I))
+				return !li->isVolatile();
+			if (const auto *cb = dyn_cast<CallBase>(&I)) {
+				if (const auto *ii = dyn_cast<IntrinsicInst>(cb)) {
+					auto id = ii->getIntrinsicID();
+					return ii->doesNotAccessMemory() ||
+					       ii->isLifetimeStartOrEnd() ||
+					       ii->isAssumeLikeIntrinsic() ||
+					       isa<DbgInfoIntrinsic>(ii) ||
+					       id == Intrinsic::x86_sse2_pause;
+				}
+				if (const auto *callee = cb->getCalledFunction()) {
+					auto n = callee->getName();
+					if (n == "__VERIFIER_assume_internal" &&
+					    cb->arg_size() >= 2) {
+						if (auto *ci = dyn_cast<ConstantInt>(
+							    cb->getArgOperand(1)))
+							return ci->getZExtValue() ==
+							       2 /* AssumeType::Spinloop */;
+					}
+					if (n == "__VERIFIER_spin_start" ||
+					    n == "__VERIFIER_loop_begin")
+						return true;
+				}
+				return false;
+			}
+			return true;
+		};
+
+		/* Find the basic block entered when `cx` fails (extractvalue(cx, 1) == false). */
+		auto findFailBlock = [](AtomicCmpXchgInst *cx) -> BasicBlock * {
+			ExtractValueInst *okEv = nullptr;
+			for (auto *u : cx->users()) {
+				if (auto *ev = dyn_cast<ExtractValueInst>(u);
+				    ev && ev->getNumIndices() == 1 && ev->getIndices()[0] == 1) {
+					okEv = ev;
+					break;
+				}
+			}
+			if (!okEv)
+				return nullptr;
+			CondBrInst *br = nullptr;
+			for (auto *u : okEv->users())
+				if (auto *b = dyn_cast<CondBrInst>(u)) {
+					br = b;
+					break;
+				}
+			if (!br)
+				return nullptr;
+			BasicBlock *okBB = br->getSuccessor(0);
+			BasicBlock *failBB = br->getSuccessor(1);
+			/* Handle inlined atomic_compare_exchange_weak Result merge:
+			 * okBB jumps straight to failBB, where a PHI carries 0 (Ok) vs 1 (Err)
+			 * and a branch in failBB dispatches on it. */
+			if (okBB->getSingleSuccessor() == failBB && okBB->size() <= 2) {
+				if (auto *mbr = dyn_cast<CondBrInst>(failBB->getTerminator())) {
+					Value *cond = mbr->getCondition();
+					bool invert = false;
+					if (auto *ic = dyn_cast<ICmpInst>(cond)) {
+						auto pred = ic->getPredicate();
+						auto *ci = dyn_cast<ConstantInt>(ic->getOperand(1));
+						if (ci && ci->isZero() &&
+						    (pred == ICmpInst::ICMP_EQ ||
+						     pred == ICmpInst::ICMP_NE)) {
+							cond = ic->getOperand(0);
+							invert = (pred == ICmpInst::ICMP_EQ);
+						}
+					} else if (auto *tr = dyn_cast<TruncInst>(cond)) {
+						cond = tr->getOperand(0);
+					}
+					if (auto *phi = dyn_cast<PHINode>(cond);
+					    phi && phi->getParent() == failBB &&
+					    phi->getNumIncomingValues() == 2) {
+						auto *vFromOk = dyn_cast<ConstantInt>(
+							phi->getIncomingValueForBlock(okBB));
+						auto *vFromFail = dyn_cast<ConstantInt>(
+							phi->getIncomingValueForBlock(
+								br->getParent()));
+						if (vFromOk && vFromFail && vFromOk->isZero() &&
+						    !vFromFail->isZero())
+							return invert ? mbr->getSuccessor(1)
+								      : mbr->getSuccessor(0);
+					}
+				}
+			}
+			return failBB;
+		};
+
+		/* True if `v` transitively depends on `target` via instructions inside `L`. */
+		auto dependsOn = [](Value *v, const Value *target, Loop *L) -> bool {
+			SmallVector<Value *, 16> work{v};
+			SmallPtrSet<Value *, 32> seen;
+			while (!work.empty()) {
+				Value *cur = work.pop_back_val();
+				if (cur == target)
+					return true;
+				if (!seen.insert(cur).second)
+					continue;
+				auto *inst = dyn_cast<Instruction>(cur);
+				if (!inst || !L->contains(inst))
+					continue;
+				for (Value *op : inst->operands())
+					work.push_back(op);
+			}
+			return false;
+		};
+
+		/* True if `phi` can influence any branch/switch that exits `L`. */
+		auto feedsLoopExit = [](PHINode *phi, Loop *L) -> bool {
+			SmallVector<const Instruction *, 16> work{phi};
+			SmallPtrSet<const Instruction *, 32> seen{phi};
+			while (!work.empty()) {
+				const Instruction *cur = work.pop_back_val();
+				for (const User *u : cur->users()) {
+					const auto *ui = dyn_cast<Instruction>(u);
+					if (!ui || !L->contains(ui))
+						continue;
+					if (const auto *br = dyn_cast<CondBrInst>(ui)) {
+						for (unsigned i = 0; i < br->getNumSuccessors();
+						     ++i)
+							if (!L->contains(br->getSuccessor(i)))
+								return true;
+						continue;
+					}
+					if (const auto *sw = dyn_cast<SwitchInst>(ui)) {
+						for (unsigned i = 0; i < sw->getNumSuccessors();
+						     ++i)
+							if (!L->contains(sw->getSuccessor(i)))
+								return true;
+						continue;
+					}
+					if (seen.insert(ui).second)
+						work.push_back(ui);
+				}
+			}
+			return false;
+		};
+
+		/* True if `v`, when reached along the failure path `pathBlocks` (from `cx`'s
+		 * block to the loop header), preserves the loop state on a spurious failure
+		 * (unchanged header PHI `targetPhi`, constant, extractvalue(cx, 0), a pure
+		 * reload of loop state on `pathBlocks`, or a loop-local value independent of
+		 * `targetPhi` when `targetPhi` cannot exit the loop). */
+		auto isPreservedOnFailPath = [&](Value *v, PHINode *targetPhi, AtomicCmpXchgInst *cx,
+						 Loop *L,
+						 const SmallPtrSetImpl<BasicBlock *> &pathBlocks)
+			-> bool {
+			const bool canExit = feedsLoopExit(targetPhi, L);
+			SmallVector<Value *, 8> work{v};
+			SmallPtrSet<Value *, 16> seen;
+			while (!work.empty()) {
+				Value *cur = work.pop_back_val();
+				if (!seen.insert(cur).second)
+					continue;
+				if (cur == targetPhi || isa<Constant>(cur))
+					continue;
+				if (auto *li = dyn_cast<LoadInst>(cur)) {
+					/* Reloading loop state on the pure failure path (e.g.
+					 * mpsc/crossbeam reloading head.index + head.block) reads
+					 * the same state on a spurious failure. */
+					if (pathBlocks.contains(li->getParent()) && !li->isVolatile())
+						continue;
+					return false;
+				}
+				if (auto *ev = dyn_cast<ExtractValueInst>(cur)) {
+					if (ev->getNumIndices() != 1 || ev->getIndices()[0] != 0)
+						return false;
+					Value *agg = ev->getAggregateOperand();
+					if (agg == cx)
+						continue;
+					if (auto *phi = dyn_cast<PHINode>(agg)) {
+						bool any = false;
+						for (unsigned i = 0; i < phi->getNumIncomingValues();
+						     ++i) {
+							if (!pathBlocks.contains(
+								    phi->getIncomingBlock(i)))
+								continue;
+							any = true;
+							Value *iv = phi->getIncomingValue(i);
+							if (iv == cx)
+								continue;
+							if (auto *ocx =
+								    dyn_cast<AtomicCmpXchgInst>(iv);
+							    ocx && ocx->isWeak())
+								continue;
+							return false;
+						}
+						if (any)
+							continue;
+					}
+					return false;
+				}
+				if (auto *phi = dyn_cast<PHINode>(cur)) {
+					bool restrictToPath = pathBlocks.contains(phi->getParent()) &&
+							      phi->getParent() != cx->getParent();
+					bool any = false;
+					for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+						if (restrictToPath &&
+						    !pathBlocks.contains(phi->getIncomingBlock(i)))
+							continue;
+						any = true;
+						work.push_back(phi->getIncomingValue(i));
+					}
+					if (!any)
+						return false;
+					continue;
+				}
+				if (isa<CastInst>(cur)) {
+					work.push_back(cast<Instruction>(cur)->getOperand(0));
+					continue;
+				}
+				if (!canExit && !dependsOn(cur, targetPhi, L))
+					continue;
+				return false;
+			}
+			return true;
+		};
+
+		/* True if a header PHI never influences any loop exit, memory access, or call
+		 * (e.g., a pure-local Backoff::step counter). */
+		auto isPureLocalBackoffPhi = [&](PHINode *phi, Loop *L) -> bool {
+			SmallVector<const Instruction *, 16> work{phi};
+			SmallPtrSet<const Instruction *, 32> seen{phi};
+			while (!work.empty()) {
+				const Instruction *cur = work.pop_back_val();
+				for (const User *u : cur->users()) {
+					const auto *ui = dyn_cast<Instruction>(u);
+					if (!ui)
+						return false;
+					if (!L->contains(ui))
+						return false; /* escapes loop */
+					if (isa<StoreInst>(ui) || isa<AtomicRMWInst>(ui) ||
+					    isa<AtomicCmpXchgInst>(ui) || isa<ReturnInst>(ui))
+						return false;
+					if (const auto *br = dyn_cast<CondBrInst>(ui)) {
+						/* OK only if neither branch target exits L */
+						for (unsigned i = 0; i < br->getNumSuccessors();
+						     ++i)
+							if (!L->contains(br->getSuccessor(i)))
+								return false;
+						continue;
+					}
+					if (isa<SwitchInst>(ui))
+						return false;
+					if (const auto *cb = dyn_cast<CallBase>(ui)) {
+						if (!isTrivialEffectFree(*cb))
+							return false;
+					}
+					if (seen.insert(ui).second)
+						work.push_back(ui);
+				}
+			}
+			return true;
+		};
+
+		for (auto *cx : weakCases) {
+			Loop *L = LI.getLoopFor(cx->getParent());
+			if (!L)
+				continue;
+			BasicBlock *header = L->getHeader();
+			BasicBlock *failBB = findFailBlock(cx);
+			if (!failBB || !L->contains(failBB))
+				continue;
+
+			/* BFS forward from failBB without crossing header: must stay inside L,
+			 * have zero side effects, and reach header along at least one backedge. */
+			SmallVector<BasicBlock *, 16> work;
+			SmallPtrSet<BasicBlock *, 16> seen;
+			SmallVector<BasicBlock *, 4> latches;
+			bool ok = true;
+			if (failBB == header) {
+				latches.push_back(cx->getParent());
+			} else {
+				seen.insert(failBB);
+				work.push_back(failBB);
+			}
+			while (!work.empty() && ok) {
+				BasicBlock *bb = work.pop_back_val();
+				for (auto &I : *bb) {
+					if (!isTrivialEffectFree(I)) {
+						ok = false;
+						break;
+					}
+				}
+				if (!ok)
+					break;
+				auto *term = bb->getTerminator();
+				if (term->getNumSuccessors() == 0) {
+					ok = false; /* return/unreachable -> exits loop */
+					break;
+				}
+				for (auto *succ : successors(bb)) {
+					if (succ == header) {
+						latches.push_back(bb);
+					} else if (!L->contains(succ)) {
+						ok = false; /* can exit loop on failure */
+						break;
+					} else if (seen.insert(succ).second) {
+						work.push_back(succ);
+					}
+				}
+			}
+			if (!ok || latches.empty())
+				continue;
+
+			/* Every header PHI must either keep its value on the failure backedge,
+			 * receive extractvalue(cx, 0) (which equals cmp on spurious failure), or
+			 * be a pure-local backoff counter that cannot affect any loop exit. */
+			seen.insert(cx->getParent());
+			for (auto &phi : header->phis()) {
+				bool phiOk = true;
+				for (auto *latch : latches) {
+					Value *inc = phi.getIncomingValueForBlock(latch);
+					if (inc == &phi || isPreservedOnFailPath(inc, &phi, cx, L, seen))
+						continue;
+					if (!isPureLocalBackoffPhi(&phi, L)) {
+						phiOk = false;
+						break;
+					}
+				}
+				if (!phiOk) {
+					ok = false;
+					break;
+				}
+			}
+			if (ok)
+				cx->setWeak(false);
+		}
 	}
 
 	/*
@@ -199,31 +772,10 @@ private:
 	 */
 	void moveEscapingAllocas(Function &F)
 	{
-		/* Rust: plain accesses are not explored, so only locals that are accessed
-		 * atomically matter (a lock or parking record living in a stack frame whose
-		 * address is handed to other threads) */
-		SmallPtrSet<const Value *, 8> atomic;
-		if (rustMode)
-			for (auto &I : instructions(F)) {
-				const Value *ptr = nullptr;
-				if (auto *li = dyn_cast<LoadInst>(&I); li && li->isAtomic())
-					ptr = li->getPointerOperand();
-				else if (auto *si = dyn_cast<StoreInst>(&I); si && si->isAtomic())
-					ptr = si->getPointerOperand();
-				else if (auto *rmw = dyn_cast<AtomicRMWInst>(&I))
-					ptr = rmw->getPointerOperand();
-				else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&I))
-					ptr = cx->getPointerOperand();
-				if (ptr)
-					atomic.insert(getUnderlyingObject(ptr));
-			}
-
 		SmallVector<AllocaInst *, 8> escaping;
 		for (auto &I : instructions(F))
 			if (auto *ai = dyn_cast<AllocaInst>(&I))
-				if ((!rustMode || atomic.contains(ai)) &&
-				    PointerMayBeCaptured(ai, /*ReturnCaptures=*/true,
-							 /*StoreCaptures=*/true))
+				if (PointerMayBeCaptured(ai, /*ReturnCaptures=*/true))
 					escaping.push_back(ai);
 
 		for (auto *ai : escaping) {
@@ -232,7 +784,8 @@ private:
 			if (ai->isArrayAllocation())
 				size = B.CreateMul(
 					size, B.CreateZExtOrTrunc(ai->getArraySize(), B.getInt64Ty()));
-			auto *mem = B.CreateCall(alloc_, {size, B.getInt64(ai->getAlign().value())});
+			auto *mem = B.CreateCall(alloc_, {size, B.getInt64(ai->getAlign().value()),
+							  B.getInt32(locIdOf(*ai))});
 			mem->takeName(ai);
 
 			/* Lifetime markers are only meaningful on allocas */
@@ -255,7 +808,7 @@ private:
 		stats_.unsupported.push_back(what + " in " + where(I));
 	}
 
-	void rewrite(Instruction &I)
+	void rewrite(Instruction &I, SmallPtrSetImpl<const Instruction *> &uninstrumentedStores)
 	{
 		IRBuilder<> B(&I);
 
@@ -264,12 +817,23 @@ private:
 				++stats_.localAccesses;
 				return;
 			}
+			if (!li->isAtomic()) {
+				auto size = DL_.getTypeStoreSize(li->getType()).getFixedValue();
+				if (size > 0) {
+					B.CreateCall(naLoad_,
+						     {li->getPointerOperand(), B.getInt64(size),
+						      B.getInt32(locIdOf(I))});
+					++stats_.naLoads;
+				}
+				return;
+			}
 			auto size = carriedSize(li->getType());
 			if (!size)
-				return unsupported(I, "load of a value wider than 8 bytes or an aggregate");
+				return unsupported(I, "atomic load of a value wider than 8 bytes or an aggregate");
 			auto *call = B.CreateCall(
 				load_, {li->getPointerOperand(),
-					B.getInt32(size | ordCode(li->getOrdering()) << 8)});
+					B.getInt32(size | ordCode(li->getOrdering()) << 8),
+					B.getInt32(locIdOf(I))});
 			auto *val = fromI64(B, call, li->getType());
 			val->takeName(li);
 			li->replaceAllUsesWith(val);
@@ -280,16 +844,57 @@ private:
 
 		if (auto *si = dyn_cast<StoreInst>(&I)) {
 			if (isLocal(si->getPointerOperand())) {
+				uninstrumentedStores.insert(si);
 				++stats_.localAccesses;
+				return;
+			}
+			if (!si->isAtomic()) {
+				auto size = DL_.getTypeStoreSize(si->getValueOperand()->getType())
+						    .getFixedValue();
+				if (size > 0) {
+					B.CreateCall(naStore_,
+						     {si->getPointerOperand(), B.getInt64(size),
+						      B.getInt32(locIdOf(I))});
+					++stats_.naStores;
+				}
 				return;
 			}
 			auto size = carriedSize(si->getValueOperand()->getType());
 			if (!size)
-				return unsupported(I, "store of a value wider than 8 bytes or an aggregate");
+				return unsupported(I, "atomic store of a value wider than 8 bytes or an aggregate");
 			B.CreateCall(store_, {si->getPointerOperand(), toI64(B, si->getValueOperand()),
-					      B.getInt32(size | ordCode(si->getOrdering()) << 8)});
+					      B.getInt32(size | ordCode(si->getOrdering()) << 8),
+					      B.getInt32(locIdOf(I))});
 			si->eraseFromParent();
 			++stats_.stores;
+			return;
+		}
+
+		if (auto *mt = dyn_cast<MemTransferInst>(&I)) {
+			Value *len = B.CreateZExtOrTrunc(mt->getLength(), B.getInt64Ty());
+			Value *loc = B.getInt32(locIdOf(I));
+			if (!isLocal(mt->getRawSource())) {
+				B.CreateCall(naLoad_, {mt->getRawSource(), len, loc});
+				++stats_.naLoads;
+			}
+			if (!isLocal(mt->getRawDest())) {
+				B.CreateCall(naStore_, {mt->getRawDest(), len, loc});
+				++stats_.naStores;
+			} else {
+				uninstrumentedStores.insert(mt);
+			}
+			return;
+		}
+
+		if (auto *ms = dyn_cast<MemSetInst>(&I)) {
+			if (!isLocal(ms->getRawDest())) {
+				Value *len = B.CreateZExtOrTrunc(ms->getLength(), B.getInt64Ty());
+				B.CreateCall(naStore_,
+					     {ms->getRawDest(), len, B.getInt32(locIdOf(I))});
+				++stats_.naStores;
+			} else {
+				uninstrumentedStores.insert(ms);
+			}
 			return;
 		}
 
@@ -306,12 +911,24 @@ private:
 			auto *call = B.CreateCall(
 				rmw_,
 				{rmw->getPointerOperand(), toI64(B, rmw->getValOperand()),
-				 B.getInt32(size | ordCode(rmw->getOrdering()) << 8 | unsigned(op) << 16)});
+				 B.getInt32(size | ordCode(rmw->getOrdering()) << 8 | unsigned(op) << 16),
+				 B.getInt32(locIdOf(I))});
 			auto *val = fromI64(B, call, rmw->getType());
 			val->takeName(rmw);
 			rmw->replaceAllUsesWith(val);
 			rmw->eraseFromParent();
 			++stats_.rmws;
+			return;
+		}
+
+		if (auto *fi = dyn_cast<FenceInst>(&I)) {
+			/* Single-thread fences are compiler barriers only */
+			if (fi->getSyncScopeID() == SyncScope::SingleThread)
+				return;
+			B.CreateCall(fence_, {B.getInt32(ordCode(fi->getOrdering())),
+					      B.getInt32(locIdOf(I))});
+			fi->eraseFromParent();
+			++stats_.fences;
 			return;
 		}
 
@@ -329,7 +946,8 @@ private:
 			       toI64(B, cx->getNewValOperand()),
 			       B.getInt32(size | ordCode(cx->getSuccessOrdering()) << 8 |
 					  ordCode(cx->getFailureOrdering()) << 16 |
-					  unsigned(cx->isWeak()) << 24)});
+					  unsigned(cx->isWeak()) << 24),
+			       B.getInt32(locIdOf(I))});
 		auto *old = fromI64(B, B.CreateExtractValue(call, 0), valTy);
 		auto *ok = B.CreateICmpNE(B.CreateExtractValue(call, 1), B.getInt64(0));
 		Value *agg = B.CreateInsertValue(PoisonValue::get(cx->getType()), old, 0);
@@ -340,12 +958,159 @@ private:
 		++stats_.cmpxchgs;
 	}
 
+	/*
+	 * GenMC's dynamic spin-assume (DSA: __VERIFIER_spin_start without a static
+	 * __VERIFIER_assume_internal or ZNE marker) relies on GenMC observing every store in
+	 * the loop (including local alloca counter/iterator updates). Because we leave
+	 * thread-local stores uninstrumented (and in -dpor-skip-na mode skip all NA stores),
+	 * DSA would falsely kill finite loops whose iterator lives in local memory (such as
+	 * Rust's `for h in hs { h.join(); }`). Remove DSA markers from any loop that has
+	 * uninstrumented stores or opaque calls; static spin-assumes and ZNE loops stay.
+	 */
+	void stripUnsoundDSA(Function &F, const SmallPtrSetImpl<const Instruction *> &uninstrumentedStores)
+	{
+		auto *spinStartFn = M_.getFunction("__VERIFIER_spin_start");
+		if (!spinStartFn || spinStartFn->use_empty())
+			return;
+		bool hasSpinStart = false;
+		for (auto &I : instructions(F))
+			if (auto *ci = dyn_cast<CallInst>(&I);
+			    ci && ci->getCalledFunction() == spinStartFn) {
+				hasSpinStart = true;
+				break;
+			}
+		if (!hasSpinStart)
+			return;
+
+		auto isSafeHook = [](const CallBase *cb) {
+			if (auto *ii = dyn_cast<IntrinsicInst>(cb))
+				return ii->isLifetimeStartOrEnd() || ii->isAssumeLikeIntrinsic() ||
+				       isa<DbgInfoIntrinsic>(ii) || ii->doesNotAccessMemory();
+			if (cb->isInlineAsm()) {
+				if (auto *ia = dyn_cast<InlineAsm>(cb->getCalledOperand())) {
+					auto s = StringRef(ia->getAsmString()).trim();
+					if (s.empty() || s == "pause" || s == "rep; nop" ||
+					    s == "nop")
+						return true;
+				}
+				return !cb->mayWriteToMemory();
+			}
+			auto *callee = cb->getCalledFunction();
+			if (!callee)
+				return false;
+			auto n = callee->getName();
+			return n == "__dpor_load" || n == "__dpor_store" || n == "__dpor_na_load" ||
+			       n == "__dpor_na_store" || n == "__dpor_rmw" || n == "__dpor_cas" ||
+			       n == "__dpor_fence" || n == "__dpor_alloc" ||
+			       n == "__dpor_set_loc" ||
+			       n == "__VERIFIER_loop_begin" || n == "__VERIFIER_spin_start" ||
+			       n == "__VERIFIER_assume_internal" ||
+			       n == "__VERIFIER_faiZNE_spin_end" ||
+			       n == "__VERIFIER_lockZNE_spin_end" ||
+			       n == "__VERIFIER_kill_thread" || n == "__VERIFIER_mutex_lock" ||
+			       n == "__VERIFIER_mutex_trylock" || n == "__VERIFIER_mutex_unlock" ||
+			       n == "__dpor_internal" || n == "__dpor_user_enter" ||
+			       n == "__dpor_user_leave";
+		};
+
+		auto *loopBeginFn = M_.getFunction("__VERIFIER_loop_begin");
+		DominatorTree DT(F);
+		LoopInfo LI(DT);
+		SmallVector<Instruction *, 8> toErase;
+		for (auto *L : LI.getLoopsInPreorder()) {
+			auto *header = L->getHeader();
+			/* Tag static spin-assumes on loops with header PHIs (pre-loaded PHI loops
+			 * like `x = load(p); while (x == 0) { x = load(p); }`) so liveness checks
+			 * verify that the reloaded value matches the pre-loop value tested on iter 1. */
+			if (!header->phis().empty()) {
+				for (auto *bb : L->blocks()) {
+					if (LI.getLoopFor(bb) != L)
+						continue;
+					for (auto &I : *bb) {
+						auto *ci = dyn_cast<CallInst>(&I);
+						if (!ci || !ci->getCalledFunction() ||
+						    ci->getCalledFunction()->getName() !=
+							    "__VERIFIER_assume_internal" ||
+						    ci->arg_size() < 2)
+							continue;
+						if (auto *c = dyn_cast<ConstantInt>(
+							    ci->getArgOperand(1));
+						    c && c->getZExtValue() == 2 /* AssumeType::Spinloop */)
+							ci->setArgOperand(
+								1, ConstantInt::get(c->getType(), 3));
+					}
+				}
+			}
+			SmallVector<CallInst *, 2> starts;
+			for (auto &I : *header)
+				if (auto *ci = dyn_cast<CallInst>(&I);
+				    ci && ci->getCalledFunction() == spinStartFn)
+					starts.push_back(ci);
+			if (starts.empty())
+				continue;
+
+			bool hasStaticOrZNE = false;
+			bool hasInvisibleEffect = false;
+			bool hasMutatingHeaderPhi = false;
+			for (auto &phi : header->phis()) {
+				for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+					if (L->contains(phi.getIncomingBlock(i)) &&
+					    phi.getIncomingValue(i) != &phi) {
+						hasMutatingHeaderPhi = true;
+						break;
+					}
+				}
+				if (hasMutatingHeaderPhi)
+					break;
+			}
+			for (auto *bb : L->blocks()) {
+				for (auto &I : *bb) {
+					if (uninstrumentedStores.contains(&I))
+						hasInvisibleEffect = true;
+					if (auto *cb = dyn_cast<CallBase>(&I)) {
+						if (auto *callee = cb->getCalledFunction()) {
+							auto n = callee->getName();
+							if (LI.getLoopFor(bb) == L &&
+							    (n == "__VERIFIER_assume_internal" ||
+							     n == "__VERIFIER_faiZNE_spin_end" ||
+							     n == "__VERIFIER_lockZNE_spin_end"))
+								hasStaticOrZNE = true;
+						}
+						if (!isSafeHook(cb))
+							hasInvisibleEffect = true;
+					}
+				}
+			}
+			if (!hasStaticOrZNE && (hasInvisibleEffect || hasMutatingHeaderPhi)) {
+				for (auto *s : starts)
+					toErase.push_back(s);
+				if (loopBeginFn) {
+					if (auto *pre = L->getLoopPreheader()) {
+						for (auto it = pre->rbegin(); it != pre->rend(); ++it) {
+							if (auto *ci = dyn_cast<CallInst>(&*it);
+							    ci && ci->getCalledFunction() == loopBeginFn) {
+								toErase.push_back(ci);
+								break;
+							}
+						}
+					}
+				}
+			}
+		}
+		for (auto *I : toErase)
+			I->eraseFromParent();
+	}
+
 	Module &M_;
 	const DataLayout &DL_;
 	DporStats &stats_;
 	LLVMContext &ctx_;
+	SmallPtrSet<const GlobalVariable *, 16> escapingTLS_;
 	StructType *casRetTy_ = nullptr;
-	FunctionCallee load_, store_, rmw_, cas_, alloc_;
+	FunctionCallee load_, store_, naLoad_, naStore_, rmw_, cas_, fence_, alloc_, setLoc_;
+	using LocKey = std::tuple<std::string, std::string, uint32_t>;
+	std::map<LocKey, uint32_t> locMap_;
+	SmallVector<LocKey, 64> locs_;
 };
 
 /*
@@ -423,15 +1188,58 @@ struct RustTest {
 	std::string name;
 	Constant *nameData;
 	Function *fn;
+	bool ignore = false;
+	bool shouldPanic = false;
+	std::string shouldPanicMsg;
 };
+
+/* Read byte `offset` from a ConstantStruct composed of byte arrays / zeroinitializers / ptrs. */
+auto readConstStructByte(const DataLayout &DL, const ConstantStruct *st, uint64_t offset,
+			 uint8_t &out) -> bool
+{
+	const auto *layout = DL.getStructLayout(st->getType());
+	if (offset >= layout->getSizeInBytes())
+		return false;
+	unsigned idx = layout->getElementContainingOffset(offset);
+	uint64_t rel = offset - layout->getElementOffset(idx);
+	const Constant *elem = st->getOperand(idx);
+	if (isa<ConstantAggregateZero>(elem)) {
+		out = 0;
+		return true;
+	}
+	if (const auto *cda = dyn_cast<ConstantDataArray>(elem)) {
+		if (cda->getElementType()->isIntegerTy(8) && rel < cda->getNumElements()) {
+			out = static_cast<uint8_t>(cda->getElementAsInteger(rel));
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Read a little-endian uint64 at byte `offset` from a ConstantStruct. */
+auto readConstStructU64(const DataLayout &DL, const ConstantStruct *st, uint64_t offset,
+			uint64_t &out) -> bool
+{
+	uint64_t v = 0;
+	for (uint64_t b = 0; b < 8; ++b) {
+		uint8_t byte = 0;
+		if (!readConstStructByte(DL, st, offset + b, byte))
+			return false;
+		v |= static_cast<uint64_t>(byte) << (8 * b);
+	}
+	out = v;
+	return true;
+}
 
 /*
  * libtest describes each #[test] with a constant TestDescAndFn: among its fields are a
- * pointer to the test's name (followed by its length) and a pointer to a function that
- * runs the test and writes its Result through an sret pointer.
+ * pointer to the test's name (followed by its length), `should_panic` (offset 0),
+ * `ignore` (offset 120), and a pointer to a function that runs the test and writes its
+ * Result<(), String> through an sret pointer.
  */
 auto discoverRustTests(Module &M) -> std::vector<RustTest>
 {
+	const DataLayout &DL = M.getDataLayout();
 	std::vector<RustTest> tests;
 	for (auto &G : M.globals()) {
 		if (!G.hasInitializer() || !G.isConstant())
@@ -470,7 +1278,35 @@ auto discoverRustTests(Module &M) -> std::vector<RustTest>
 		if (!fn || !nameVar)
 			continue;
 		auto raw = cast<ConstantDataArray>(nameVar->getInitializer())->getRawDataValues();
-		tests.push_back({raw.substr(0, nameLen).str(), nameVar, fn});
+		RustTest rt{raw.substr(0, nameLen).str(), nameVar, fn, false, false, ""};
+		const auto *layout = DL.getStructLayout(st->getType());
+		if (layout->getSizeInBytes() >= 124) {
+			uint8_t spTag = 0, ignByte = 0;
+			if (readConstStructByte(DL, st, 0, spTag) && (spTag == 1 || spTag == 2)) {
+				rt.shouldPanic = true;
+				if (spTag == 2 && st->getNumOperands() > 1) {
+					unsigned ptrIdx = layout->getElementContainingOffset(8);
+					uint64_t msgLen = 0;
+					if (auto *mgv = dyn_cast<GlobalVariable>(
+						    st->getOperand(ptrIdx)->stripPointerCasts());
+					    mgv && mgv->hasInitializer() &&
+					    readConstStructU64(DL, st, 16, msgLen)) {
+						if (auto *mbytes = dyn_cast<ConstantDataArray>(
+							    mgv->getInitializer());
+						    mbytes &&
+						    mbytes->getElementType()->isIntegerTy(8) &&
+						    msgLen <= mbytes->getNumElements())
+							rt.shouldPanicMsg =
+								mbytes->getRawDataValues()
+									.substr(0, msgLen)
+									.str();
+					}
+				}
+			}
+			if (readConstStructByte(DL, st, 120, ignByte) && ignByte == 1)
+				rt.ignore = true;
+		}
+		tests.push_back(std::move(rt));
 	}
 	std::sort(tests.begin(), tests.end(),
 		  [](const RustTest &a, const RustTest &b) { return a.name < b.name; });
@@ -485,11 +1321,14 @@ auto buildRustEntry(Module &M, const std::vector<RustTest> &tests) -> Function *
 	auto *i32 = Type::getInt32Ty(ctx);
 	auto *i64 = Type::getInt64Ty(ctx);
 
-	auto *entryTy = StructType::get(ctx, {ptr, i64, ptr});
+	auto *entryTy = StructType::get(ctx, {ptr, i64, ptr, i64});
 	std::vector<Constant *> rows;
-	for (const auto &t : tests)
+	for (const auto &t : tests) {
+		uint64_t flags = (t.shouldPanic ? 1ULL : 0ULL) | (t.ignore ? 2ULL : 0ULL);
 		rows.push_back(ConstantStruct::get(
-			entryTy, {t.nameData, ConstantInt::get(i64, t.name.size()), t.fn}));
+			entryTy, {t.nameData, ConstantInt::get(i64, t.name.size()), t.fn,
+				  ConstantInt::get(i64, flags)}));
+	}
 	auto *tableTy = ArrayType::get(entryTy, rows.size());
 	auto *table = new GlobalVariable(M, tableTy, true, GlobalValue::InternalLinkage,
 					 ConstantArray::get(tableTy, rows), "__dpor_rust_tests");
@@ -514,10 +1353,41 @@ void redirectRustLibcCalls(Module &M)
 					    "malloc",	      "calloc",	      "realloc",
 					    "free",	      "posix_memalign", "aligned_alloc",
 					    "syscall",	      "clock_gettime", "nanosleep",
-					    "clock_nanosleep"};
+					    "clock_nanosleep", "gettid",      "mmap",
+					    "mmap64"};
 	for (const auto *name : names)
 		if (auto *F = M.getFunction(name); F && F->isDeclaration())
 			F->setName(std::string("__dpor_") + name);
+	if (auto *F = M.getFunction("pthread_exit"); F && F->isDeclaration())
+		F->setName("__VERIFIER_thread_exit");
+
+	/* Mark non-capturing pointer arguments on known libc/runtime declarations so
+	 * PostOrderFunctionAttrsPass can infer captures(none) on callers (std::thread::sleep,
+	 * Instant::now, Mutex::lock, etc.) without moving thread-local temporaries to arena. */
+	auto noCap = Attribute::getWithCaptureInfo(M.getContext(), CaptureInfo::none());
+	auto markAllPtrArgsNoCap = [&](StringRef fnName) {
+		if (auto *F = M.getFunction(fnName); F && F->isDeclaration())
+			for (unsigned i = 0; i < F->arg_size(); ++i)
+				if (F->getArg(i)->getType()->isPointerTy())
+					F->addParamAttr(i, noCap);
+	};
+	for (StringRef fn : {"__dpor_clock_gettime", "__dpor_nanosleep", "__dpor_clock_nanosleep",
+			     "__dpor_pthread_join", "__dpor_futex_mutex_lock", "__dpor_free",
+			     "__VERIFIER_mutex_init", "__VERIFIER_mutex_lock",
+			     "__VERIFIER_mutex_trylock", "__VERIFIER_mutex_unlock",
+			     "__VERIFIER_mutex_destroy", "write", "read", "strlen", "memcmp",
+			     "bcmp", "memchr", "abort", "__assert_fail"})
+		markAllPtrArgsNoCap(fn);
+	if (auto *F = M.getFunction("__dpor_pthread_create"); F && F->isDeclaration()) {
+		if (F->arg_size() >= 1 && F->getArg(0)->getType()->isPointerTy())
+			F->addParamAttr(0, noCap); /* pthread_t *thread */
+		if (F->arg_size() >= 2 && F->getArg(1)->getType()->isPointerTy())
+			F->addParamAttr(1, noCap); /* const pthread_attr_t *attr */
+		/* arg 3 (void *arg) genuinely escapes to the child thread! */
+	}
+	if (auto *F = M.getFunction("__dpor_posix_memalign"); F && F->isDeclaration())
+		if (F->arg_size() >= 1 && F->getArg(0)->getType()->isPointerTy())
+			F->addParamAttr(0, noCap);
 }
 
 /*
@@ -529,13 +1399,22 @@ void dropSchedulingHints(Module &M)
 {
 	SmallVector<CallBase *, 32> dead;
 	auto *yield = M.getFunction("sched_yield");
+	auto isYieldFn = [&](const Function *F) {
+		if (!F)
+			return false;
+		if (yield && yield->isDeclaration() && F == yield)
+			return true;
+		auto dem = llvm::demangle(F->getName().str());
+		return dem == "std::thread::functions::yield_now" ||
+		       dem == "std::thread::yield_now";
+	};
 	for (auto &F : M)
 		for (auto &I : instructions(F)) {
 			auto *cb = dyn_cast<CallBase>(&I);
 			if (!cb || isa<InvokeInst>(cb))
 				continue;
 			if (cb->getIntrinsicID() == Intrinsic::x86_sse2_pause ||
-			    (yield && yield->isDeclaration() && cb->getCalledFunction() == yield))
+			    isYieldFn(cb->getCalledFunction()))
 				dead.push_back(cb);
 		}
 	for (auto *cb : dead) {
@@ -548,10 +1427,9 @@ void dropSchedulingHints(Module &M)
 /*
  * The loop bound (GenMC's -unroll): a thread that goes round a loop more than `bound`
  * times is stopped there, and the explorer reports how many runs that happened in.
- * Only loops that issue explored events are bounded - atomic accesses, or calls that may
- * reach one or a lock, thread or futex operation. Any other loop is ordinary computation
- * the explorer does not see, and bounding it would only cut it short. Calls through
- * pointers are not followed.
+ * Only loops that issue explored events are bounded - atomic accesses, indirect calls
+ * (closures / dyn Trait / Future::poll), or calls that may reach one or a lock, thread
+ * or futex operation. Any other loop is ordinary computation the explorer does not see.
  */
 auto issuesEvent(const Instruction &I, const SmallPtrSetImpl<const Function *> &eventFuns) -> bool
 {
@@ -559,11 +1437,13 @@ auto issuesEvent(const Instruction &I, const SmallPtrSetImpl<const Function *> &
 		return li->isAtomic();
 	if (const auto *si = dyn_cast<StoreInst>(&I))
 		return si->isAtomic();
-	if (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I))
+	if (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I) || isa<FenceInst>(I))
 		return true;
-	if (const auto *cb = dyn_cast<CallBase>(&I))
+	if (const auto *cb = dyn_cast<CallBase>(&I)) {
 		if (const auto *callee = cb->getCalledFunction())
 			return eventFuns.contains(callee);
+		return !cb->isInlineAsm();
+	}
 	return false;
 }
 
@@ -575,7 +1455,9 @@ auto boundRustLoops(Module &M, unsigned bound) -> unsigned
 		if (F.isDeclaration() &&
 		    (name.starts_with("__VERIFIER_") || name == "__dpor_pthread_create" ||
 		     name == "__dpor_pthread_join" || name == "__dpor_syscall" ||
-		     name == "__dpor_futex_mutex_lock"))
+		     name == "__dpor_futex_mutex_lock" || name == "__dpor_load" ||
+		     name == "__dpor_store" || name == "__dpor_rmw" || name == "__dpor_cas" ||
+		     name == "__dpor_fence"))
 			eventFuns.insert(&F);
 	}
 	for (bool changed = true; changed;) {
@@ -738,21 +1620,62 @@ void lowerRustMutexes(Module &M)
 				swaps.push_back(ci);
 		}
 		auto dem = llvm::demangle(F.getName().str());
-		const bool isTryLock = StringRef(dem).starts_with("<std::sync::poison::mutex::Mutex<") &&
+		const bool isTryLock = (StringRef(dem).starts_with("<std::sync::poison::mutex::Mutex<") ||
+					StringRef(dem).starts_with("<std::sync::nonpoison::mutex::Mutex<") ||
+					StringRef(dem).starts_with("<std::sync::mutex::Mutex<")) &&
 				       StringRef(dem).ends_with(">::try_lock");
+
+		if (contended.empty() && wakes.empty() && !isTryLock)
+			continue;
+
+		DominatorTree DT(F);
+		auto hasIntervening = [&](Instruction *dom, Instruction *target,
+					  const SmallVectorImpl<Instruction *> &barriers) {
+			for (auto *b : barriers)
+				if (samePtr(b->getOperand(0), target->getOperand(0)) &&
+				    DT.dominates(dom, b) && DT.dominates(b, target))
+					return true;
+			return false;
+		};
+		auto findClosestDom = [&](CallInst *target,
+					  const SmallVectorImpl<Instruction *> &cands,
+					  const SmallPtrSetImpl<Instruction *> &claimed,
+					  const SmallVectorImpl<Instruction *> &barriers)
+			-> Instruction * {
+			Instruction *best = nullptr;
+			for (auto *c : cands) {
+				if (claimed.contains(c) ||
+				    !samePtr(c->getOperand(0), target->getArgOperand(0)))
+					continue;
+				if (!DT.dominates(c, target))
+					continue;
+				if (hasIntervening(c, target, barriers))
+					continue;
+				if (!best || DT.dominates(best, c))
+					best = c;
+			}
+			return best;
+		};
+
+		/* Snapshot original lists as barriers before erasing matched instructions */
+		SmallVector<Instruction *, 4> allCases = cases, allSwaps = swaps;
+		SmallPtrSet<Instruction *, 4> claimedCases, claimedSwaps;
 
 		/* Operand 0 is the address for the helper calls and for both instructions */
 		for (auto *slow : contended) {
-			Instruction *cas = nullptr;
-			for (auto *c : cases)
-				if (samePtr(c->getOperand(0), slow->getArgOperand(0)))
-					cas = cas ? slow /* ambiguous */ : c;
+			Instruction *cas = findClosestDom(slow, allCases, claimedCases, allSwaps);
 			auto *retTy = cas ? dyn_cast<StructType>(cas->getType()) : nullptr;
-			if (!cas || cas == slow || !retTy || retTy->getNumElements() != 2) {
+			const bool validRet =
+				retTy && retTy->getNumElements() == 2 &&
+				(!isa<AtomicCmpXchgInst>(cas) ||
+				 (retTy->getElementType(0)->isIntegerTy(32) &&
+				  retTy->getElementType(1)->isIntegerTy(1)));
+			if (!cas || !validRet) {
 				++missed;
 				missedIn.insert(llvm::demangle(F.getName().str()));
 				continue;
 			}
+			claimedCases.insert(cas);
 			IRBuilder<> B(cas);
 			B.CreateCall(lockFn, {cas->getOperand(0)});
 			/* Success: Ok(0) from the helper, { 0, true } from the instruction */
@@ -766,15 +1689,13 @@ void lowerRustMutexes(Module &M)
 			++locks;
 		}
 		for (auto *wake : wakes) {
-			Instruction *swap = nullptr;
-			for (auto *c : swaps)
-				if (samePtr(c->getOperand(0), wake->getArgOperand(0)))
-					swap = swap ? wake : c;
-			if (!swap || swap == wake || !swap->getType()->isIntegerTy(32)) {
+			Instruction *swap = findClosestDom(wake, allSwaps, claimedSwaps, allCases);
+			if (!swap || !swap->getType()->isIntegerTy(32)) {
 				++missed;
 				missedIn.insert(llvm::demangle(F.getName().str()));
 				continue;
 			}
+			claimedSwaps.insert(swap);
 			IRBuilder<> B(swap);
 			B.CreateCall(unlockFn, {swap->getOperand(0)});
 			swap->replaceAllUsesWith(ConstantInt::get(i32, 1)); /* was locked, no waiters */
@@ -782,21 +1703,41 @@ void lowerRustMutexes(Module &M)
 			swaps.erase(std::find(swaps.begin(), swaps.end(), swap));
 			++unlocks;
 		}
-		if (isTryLock && cases.size() == 1) {
-			auto *cas = cases[0];
-			auto *retTy = dyn_cast<StructType>(cas->getType());
-			if (retTy && retTy->getNumElements() == 2) {
-				IRBuilder<> B(cas);
-				auto *r = B.CreateCall(trylockFn, {cas->getOperand(0)});
-				/* helper: { 0 = Ok / 1 = Err, value }; instruction: { old, success } */
-				Value *second = r;
-				if (isa<AtomicCmpXchgInst>(cas))
-					second = B.CreateICmpEQ(r, ConstantInt::get(i32, 0));
-				Value *res = B.CreateInsertValue(PoisonValue::get(retTy), r, 0);
-				res = B.CreateInsertValue(res, second, 1);
-				cas->replaceAllUsesWith(res);
-				cas->eraseFromParent();
-				++trylocks;
+		if (isTryLock) {
+			bool okTry = false;
+			if (cases.size() == 1) {
+				auto *cas = cases[0];
+				auto *retTy = dyn_cast<StructType>(cas->getType());
+				if (retTy && retTy->getNumElements() == 2 &&
+				    retTy->getElementType(0)->isIntegerTy() &&
+				    retTy->getElementType(1)->isIntegerTy()) {
+					IRBuilder<> B(cas);
+					auto *r = B.CreateCall(trylockFn, {cas->getOperand(0)});
+					/* helper: { 0 = Ok / 1 = Err, value };
+					 * instruction: { old, success } */
+					Value *first = B.CreateZExtOrTrunc(
+						r, retTy->getElementType(0));
+					Value *second =
+						isa<AtomicCmpXchgInst>(cas)
+							? B.CreateZExtOrTrunc(
+								  B.CreateICmpEQ(
+									  r,
+									  ConstantInt::get(i32, 0)),
+								  retTy->getElementType(1))
+							: B.CreateZExtOrTrunc(
+								  r, retTy->getElementType(1));
+					Value *res = B.CreateInsertValue(
+						PoisonValue::get(retTy), first, 0);
+					res = B.CreateInsertValue(res, second, 1);
+					cas->replaceAllUsesWith(res);
+					cas->eraseFromParent();
+					++trylocks;
+					okTry = true;
+				}
+			}
+			if (!okTry) {
+				++missed;
+				missedIn.insert(llvm::demangle(F.getName().str()));
 			}
 		}
 	}
@@ -868,7 +1809,8 @@ auto classifyRustFunction(StringRef mangled) -> RustClass
 						"object", "miniz_oxide", "memchr", "adler2", "libc",
 						"cfg_if", "compiler_builtins", "panic_abort",
 						"panic_unwind", "unwind", "getopts", "rustc_std_workspace_core",
-						"rustc_std_workspace_alloc", "proc_macro"};
+						"rustc_std_workspace_alloc", "proc_macro",
+						"__rustc", "___rustc"};
 	bool isStd = false;
 	for (const auto *c : stdFamily)
 		isStd |= crate == c;
@@ -959,8 +1901,24 @@ auto DporPass::run(Module &M, ModuleAnalysisManager &AM) -> PreservedAnalyses
 				raw_fd_ostream out(testsOut, ec);
 				if (ec)
 					report_fatal_error("DporPass: cannot write the test list");
-				for (const auto &t : tests)
-					out << t.name << "\n";
+				for (const auto &t : tests) {
+					out << t.name;
+					if (t.ignore || t.shouldPanic) {
+						out << "\t"
+						    << (t.ignore ? "ignore" : "")
+						    << (t.ignore && t.shouldPanic ? "," : "")
+						    << (t.shouldPanic ? "should_panic" : "");
+						if (t.shouldPanic && !t.shouldPanicMsg.empty()) {
+							out << "\t";
+							for (char ch : t.shouldPanicMsg)
+								out << (ch == '\n' || ch == '\r' ||
+										ch == '\t'
+									? ' '
+									: ch);
+						}
+					}
+					out << "\n";
+				}
 			}
 			entry = buildRustEntry(M, tests);
 			dropSchedulingHints(M);
@@ -980,14 +1938,35 @@ auto DporPass::run(Module &M, ModuleAnalysisManager &AM) -> PreservedAnalyses
 	if (!instrument)
 		return PreservedAnalyses::none();
 
-	if (rustMode && unroll_ >= 0)
-		boundRustLoops(M, static_cast<unsigned>(unroll_));
 	Instrumenter instr(M, stats);
 	for (auto &F : M) {
 		if (F.isDeclaration() || F.hasFnAttribute(Attribute::Naked) ||
 		    (F.getName().starts_with("__dpor_") && F.getName() != "__dpor_main"))
 			continue;
 		instr.run(F);
+	}
+	instr.emitLocTable();
+	/* Bound loops AFTER strengthenWeakCASRetryLoops / stripUnsoundDSA so the injected
+	 * dpor.bound counter PHI never interferes with weak-CAS or spin-assume analysis. */
+	if (rustMode && unroll_ >= 0)
+		boundRustLoops(M, static_cast<unsigned>(unroll_));
+	/* Clear inferred memory/nosync attributes on defined functions: after instrumentation
+	 * replaces atomic loads with __dpor_load() calls, stale memory(read) / nosync attrs
+	 * would let backend codegen (-O1) illegally CSE or hoist instrumented calls. */
+	for (auto &F : M) {
+		if (F.isDeclaration())
+			continue;
+		F.removeFnAttr(Attribute::Memory);
+		F.removeFnAttr(Attribute::NoSync);
+		F.removeFnAttr(Attribute::Speculatable);
+	}
+	if (rustMode) {
+		auto *i32 = Type::getInt32Ty(M.getContext());
+		new GlobalVariable(M, i32, true, GlobalValue::ExternalLinkage,
+				   ConstantInt::get(i32, 1), "__dpor_no_uninit_mode");
+		if (skipNa)
+			new GlobalVariable(M, i32, true, GlobalValue::ExternalLinkage,
+					   ConstantInt::get(i32, 1), "__dpor_no_na_mode");
 	}
 	fixInternalFunctionABI(M);
 	return PreservedAnalyses::none();

@@ -1,0 +1,48 @@
+diff --git a/genmc/genmc/Verification/GenMCDriver.cpp b/genmc/genmc/Verification/GenMCDriver.cpp
+--- a/genmc/genmc/Verification/GenMCDriver.cpp
++++ b/genmc/genmc/Verification/GenMCDriver.cpp
+@@ -130,7 +130,7 @@ void GenMCDriver::repairDanglingReads(ExecutionGraph &g)
+ {
+ 	for (auto i = 0; i < g.getNumThreads(); i++) {
+ 		auto *rLab = genmc::dyn_cast<ReadLabel>(g.getLastThreadLabel(i));
+-		if (rLab && !rLab->getRf() && !rLab->isSkeleton()) {
++		if (rLab && !rLab->getRf() && !rLab->isSkeleton() && (Config::emitNALabels || !rLab->isNotAtomic())) {
+ 			repairRead(g, rLab);
+ 			updateLabelViews(rLab);
+ 		}
+@@ -2337,7 +2337,8 @@ void GenMCDriver::reportError(Event pos, const ErrorDetails &details)
+ 	/* Metadata run is over: if the error is an invalid access, change the RF of the
+ 	 * offending event to BOTTOM, so that we do not try to get its value. */
+ 	auto *errLab = details.pos ? g.getEventLabel(*details.pos) : nullptr;
+-	if (errLab && isInvalidAccessError(details.type) && genmc::isa<ReadLabel>(errLab))
++	if (errLab && genmc::isa<ReadLabel>(errLab) &&
++	    (isInvalidAccessError(details.type) || (!Config::emitNALabels && errLab->isNotAtomic())))
+ 		genmc::dyn_cast<ReadLabel>(errLab)->setRf(nullptr);
+ 
+ 	/* Print basic error message (graph) */
+@@ -3184,6 +3185,8 @@ auto GenMCDriver::updateErrorInfoAndMaybeExit(Event pos, bool isNA, const EventD
+ 	if (dbg && (!isNA || Config::emitNALabels)) {
+ 		VERIFY(!dbgInfo_.contains(pos));
+ 		dbgInfo_[pos] = *dbg;
++	} else if (dbg && bufferedError_ && getScheduler().isErrorReplayEvent(pos)) {
++		dbgInfo_[pos] = *dbg;
+ 	}
+ 
+ 	/* Check whether error replay is complete */
+diff --git a/genmc/genmc/Verification/Scheduler.cpp b/genmc/genmc/Verification/Scheduler.cpp
+--- a/genmc/genmc/Verification/Scheduler.cpp
++++ b/genmc/genmc/Verification/Scheduler.cpp
+@@ -90,9 +90,10 @@ static auto calculateReplaySchedule(const ExecutionGraph &g, const Config *conf,
+ 	/* If we are error-replaying, move error event last */
+ 	if (errorEvent) {
+ 		auto it = std::ranges::find(result, *errorEvent);
+-		VERIFY(it != result.end());
+-		result.erase(it);
+-		result.push_back(*errorEvent);
++		if (it != result.end()) {
++			result.erase(it);
++			result.push_back(*errorEvent);
++		}
+ 	}
+ 
+ 	/* Erase any non-schedulable threads (if possible) */

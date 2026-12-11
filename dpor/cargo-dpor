@@ -10,10 +10,15 @@
 #   --keep-going               explore all interleavings even after a failing one
 #   --skip-std-internals       do not explore the standard library's own thread bookkeeping
 #                              (much faster; assumes that bookkeeping is correct)
+#   --skip-na                  skip non-atomic load/store checks (faster; disables UnsafeCell
+#                              data-race detection)
+#   --strict                   fail if any unsupported memory operation is encountered
 #   --unroll <N>               stop a thread that goes round a loop of explored operations
 #                              more than N times (as genmc -unroll; default: no bound).
 #                              Runs cut this way are counted and reported
 #   --disable-spin-assume      do not turn side-effect-free spin loops into assumes
+#   --ignored                  run only #[ignore] tests
+#   --include-ignored          run both normal and #[ignore] tests
 #   --verbose                  show the explorer's full report for every test
 set -euo pipefail
 
@@ -24,15 +29,19 @@ llvm_config="${LLVM_CONFIG:-llvm-config-23}"
 bindir="$("$llvm_config" --bindir)"
 cc="${CC:-gcc}"
 
-model=sc; keep=(); verbose=0; filter=""; passflags=()
+model=sc; keep=(); verbose=0; filter=""; passflags=(); run_ignored=0; include_ignored=0
 cargo_args=()
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--model) model="$2"; shift 2 ;;
 	--keep-going) keep=(--keep-going); shift ;;
 	--skip-std-internals) passflags+=(-dpor-skip-std-internals); shift ;;
+	--skip-na) passflags+=(-dpor-skip-na); shift ;;
+	--strict) passflags+=(--strict); shift ;;
 	--unroll) passflags+=("--unroll=$2"); shift 2 ;;
 	--disable-spin-assume) passflags+=(--disable-spin-assume); shift ;;
+	--ignored) run_ignored=1; shift ;;
+	--include-ignored) include_ignored=1; shift ;;
 	--verbose) verbose=1; shift ;;
 	--) shift; filter="${1:-}"; break ;;
 	*) cargo_args+=("$1"); shift ;;
@@ -64,7 +73,7 @@ RUSTFLAGS="${flags[*]}" rustup run "$toolchain" cargo test --no-run \
 # cargo names each test executable it built; its bitcode sits next to it
 mapfile -t bcs < <(sed -n 's/^ *Executable .*(\(.*\))$/\1.bc/p' "$work/cargo.log")
 
-pass=0; fail=0; n=0
+pass=0; fail=0; ignored=0; n=0
 for bc in "${bcs[@]}"; do
 	[ -f "$bc" ] || { echo "cargo-dpor: no bitcode at $bc" >&2; continue; }
 	n=$((n + 1)); stem="$work/bin$n"
@@ -75,12 +84,31 @@ for bc in "${bcs[@]}"; do
 	"$cc" -static -o "$stem.elf" "$stem.o" "$build/dpor_rt.o" -lm 2>"$stem.link.err" ||
 		{ cat "$stem.link.err" >&2; exit 1; }
 
-	while IFS= read -r test; do
+	while IFS=$'\t' read -r test meta expected_msg; do
 		[ -z "$filter" ] || [[ "$test" == *"$filter"* ]] || continue
+		is_ignored=0; is_should_panic=0
+		[[ ",$meta," == *",ignore,"* ]] && is_ignored=1
+		[[ ",$meta," == *",should_panic,"* ]] && is_should_panic=1
+		if [ "$run_ignored" = 1 ] && [ "$is_ignored" = 0 ]; then
+			continue
+		fi
+		if [ "$run_ignored" = 0 ] && [ "$include_ignored" = 0 ] && [ "$is_ignored" = 1 ]; then
+			echo "test $test ... ignored"
+			ignored=$((ignored + 1))
+			continue
+		fi
+		extra=()
+		if [ "$is_should_panic" = 1 ]; then
+			if [ -n "$expected_msg" ]; then
+				extra=(--expect-panic-msg "$expected_msg")
+			else
+				extra=(--expect-panic)
+			fi
+		fi
 		log="$stem.$(echo "$test" | tr -c 'A-Za-z0-9_\n' '_').log"
 		rc=0
 		timeout "${DPOR_TEST_TIMEOUT:-600}" "$build/dethv-dpor" --model "$model" "${keep[@]}" \
-			"$stem.elf" "$test" >"$log" 2>&1 || rc=$?
+			"${extra[@]}" "$stem.elf" "$test" >"$log" 2>&1 || rc=$?
 		execs=$(grep -o 'complete executions explored: [0-9]*' "$log" | grep -o '[0-9]*$' || true)
 		blocked=$(grep -o 'blocked executions seen: [0-9]*' "$log" | grep -o '[0-9]*$' || true)
 		bounded=$(grep -o 'stopped at the loop bound: [0-9]*' "$log" | grep -o '[0-9]*$' || true)
@@ -103,5 +131,5 @@ for bc in "${bcs[@]}"; do
 done
 [ "$n" -gt 0 ] || { echo "cargo-dpor: no test binaries found under $target_dir" >&2; exit 2; }
 echo
-echo "test result: $([ "$fail" = 0 ] && echo ok || echo FAILED). $pass passed; $fail failed"
+echo "test result: $([ "$fail" = 0 ] && echo ok || echo FAILED). $pass passed; $fail failed; $ignored ignored"
 [ "$fail" = 0 ]

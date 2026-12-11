@@ -33,6 +33,7 @@ while [ $# -gt 0 ]; do
 	--keep) keep="$2"; shift 2 ;;
 	--unroll) iflags+=("--unroll=$2"); shift 2 ;;
 	--disable-spin-assume) iflags+=("--disable-spin-assume"); shift ;;
+	--strict) iflags+=("--strict"); shift ;;
 	*.c | *.ll) srcs+=("$1"); shift ;;
 	*) cflags+=("$1"); shift ;;
 	esac

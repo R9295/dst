@@ -1,0 +1,15 @@
+diff --git a/genmc/genmc/Verification/GenMCDriver.cpp b/genmc/genmc/Verification/GenMCDriver.cpp
+--- a/genmc/genmc/Verification/GenMCDriver.cpp
++++ b/genmc/genmc/Verification/GenMCDriver.cpp
+@@ -2882,7 +2883,10 @@ auto GenMCDriver::restrictAndRevisit(const WorkList::ItemT &item) -> bool
+ 	/* First, appropriately restrict the worklist and the graph */
+ 	auto &g = getExec().getGraph();
+ 	auto *br = genmc::dyn_cast<BackwardRevisit>(&*item);
+-	auto stamp = g.getEventLabel(br ? br->getRev() : item->getPos())->getStamp();
++	auto *wcf = genmc::dyn_cast<WeakCasFailureRevisit>(&*item);
++	auto stamp = wcf ? std::max(g.getEventLabel(wcf->getPos())->getStamp(),
++				    g.getEventLabel(wcf->getRev())->getStamp())
++			 : g.getEventLabel(br ? br->getRev() : item->getPos())->getStamp();
+ 	getExec().restrict(stamp);
+ 	GENMC_DEBUG(if (getConf()->validateExecGraphs) g.validate(););
+ 	/* Cutting the graph bypasses the incremental counter updates */

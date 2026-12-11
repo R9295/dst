@@ -18,7 +18,10 @@
 #include "passes/ModuleInfo.hpp"
 #include "passes/Transforms/CallInfoCollectionPass.hpp"
 #include "passes/Transforms/DeclareInternalsPass.hpp"
+#include "passes/Transforms/EliminateCASPHIsPass.hpp"
+#include "passes/Transforms/EliminateUnusedCodePass.hpp"
 #include "passes/Transforms/EscapeCheckerPass.hpp"
+#include "passes/Transforms/LocalSimplifyCFGPass.hpp"
 #include "passes/Transforms/SpinAssumePass.hpp"
 
 #include <llvm/IR/LLVMContext.h>
@@ -27,6 +30,16 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Transforms/IPO/FunctionAttrs.h>
+#include <llvm/Transforms/IPO/ModuleInliner.h>
+#include <llvm/Transforms/Scalar/ADCE.h>
+#include <llvm/Transforms/Scalar/JumpThreading.h>
+#include <llvm/Transforms/Scalar/LoopDeletion.h>
+#include <llvm/Transforms/Scalar/SCCP.h>
+#include <llvm/Transforms/Scalar/SROA.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Utils/LoopSimplify.h>
+#include <llvm/Transforms/Utils/Mem2Reg.h>
 
 #include <cstdlib>
 #include <memory>
@@ -52,6 +65,9 @@ static cl::opt<bool> noGenmcPasses(
 	cl::cat(cat));
 static cl::opt<bool> quiet("quiet", cl::desc("Do not print the instrumentation summary"),
 			   cl::cat(cat));
+static cl::opt<bool> strict("strict",
+			    cl::desc("Fail instrumentation if any memory operation is unsupported"),
+			    cl::cat(cat));
 
 auto main(int argc, char **argv) -> int
 {
@@ -80,7 +96,7 @@ auto main(int argc, char **argv) -> int
 	conf.helper = false;
 	conf.confirmation = false;
 	conf.finalWrite = false;
-	conf.liveness = false;
+	conf.liveness = true;
 	conf.bam = true;
 	if (unroll >= 0)
 		conf.unroll = static_cast<unsigned>(unroll);
@@ -88,11 +104,12 @@ auto main(int argc, char **argv) -> int
 	DporStats stats;
 	if (dporRustMode()) {
 		/*
-		 * Rust: GenMC's interpreter-oriented pipeline does not apply, but its spin-loop
-		 * pass does. Prepare the crate, optimise it with LLVM's standard pipeline so
-		 * that loops are in SSA form with their callees inlined, let GenMC turn the
-		 * loops it can prove free of side effects into assumes, then bound the rest
-		 * (--unroll) and insert the hooks.
+		 * Rust: avoid LLVM's full O1 pipeline (GVN/EarlyCSE/DSE/InstCombine can fold,
+		 * hoist, or eliminate relaxed atomics and hide concurrency bugs). Run a
+		 * concurrency-safe pipeline matching GenMC's own transforms: cost-bounded
+		 * inlining so spin loops expose their callees, SROA/mem2reg + CFG/loop
+		 * canonicalization so SpinAssumePass sees clean SSA loops, then spin-assume
+		 * and DPOR instrumentation.
 		 */
 		LoopAnalysisManager lam;
 		CGSCCAnalysisManager cgam;
@@ -109,10 +126,43 @@ auto main(int argc, char **argv) -> int
 
 		ModulePassManager mpm;
 		mpm.addPass(DporPass(&stats, DporPass::Stage::Prepare));
-		mpm.addPass(pb.buildPerModuleDefaultPipeline(OptimizationLevel::O1));
 		mpm.addPass(DeclareInternalsPass());
+		{
+			FunctionPassManager preFpm;
+			preFpm.addPass(SROAPass(SROAOptions::PreserveCFG));
+			preFpm.addPass(PromotePass());
+			preFpm.addPass(LocalSimplifyCFGPass());
+			mpm.addPass(createModuleToFunctionPassAdaptor(std::move(preFpm)));
+		}
+		mpm.addPass(ModuleInlinerPass());
+		{
+			FunctionPassManager fpm;
+			fpm.addPass(SROAPass(SROAOptions::PreserveCFG));
+			fpm.addPass(PromotePass());
+			fpm.addPass(LocalSimplifyCFGPass());
+			fpm.addPass(LoopSimplifyPass());
+			fpm.addPass(createFunctionToLoopPassAdaptor(LoopDeletionPass()));
+			fpm.addPass(SCCPPass());
+			fpm.addPass(JumpThreadingPass());
+			fpm.addPass(SCCPPass());
+			fpm.addPass(ADCEPass());
+			fpm.addPass(SimplifyCFGPass(SimplifyCFGOptions().speculateBlocks(false)));
+			fpm.addPass(LoopSimplifyPass());
+			fpm.addPass(createFunctionToLoopPassAdaptor(LoopDeletionPass()));
+			fpm.addPass(SimplifyCFGPass(SimplifyCFGOptions().speculateBlocks(false)));
+			fpm.addPass(ADCEPass());
+			fpm.addPass(SimplifyCFGPass(SimplifyCFGOptions().speculateBlocks(false)));
+			fpm.addPass(EliminateCASPHIsPass());
+			fpm.addPass(JumpThreadingPass());
+			fpm.addPass(EliminateUnusedCodePass());
+			mpm.addPass(createModuleToFunctionPassAdaptor(std::move(fpm)));
+		}
 		if (!noSpinAssume)
-			mpm.addPass(SpinAssumePass(false));
+			mpm.addPass(SpinAssumePass(true));
+		/* Infer captures(none) so moveEscapingAllocas does not move every &self / sret
+		 * stack temporary into the explored arena; DporPass clears Memory/NoSync attrs
+		 * after instrumentation so backend codegen never hoists/CSEs hook calls. */
+		mpm.addPass(createModuleToPostOrderCGSCCPassAdaptor(PostOrderFunctionAttrsPass()));
 		mpm.addPass(DporPass(&stats, DporPass::Stage::Instrument, unroll));
 		mpm.run(*mod, mam);
 	} else {
@@ -137,13 +187,19 @@ auto main(int argc, char **argv) -> int
 	LLVMModule::printLLVMModule(*mod, outputFile);
 
 	if (!quiet) {
-		errs() << "dpor-instrument: " << stats.loads << " loads, " << stats.stores
-		       << " stores, " << stats.rmws << " atomicrmw, " << stats.cmpxchgs
-		       << " cmpxchg instrumented; " << stats.localAccesses
-		       << " thread-local accesses left alone; " << stats.movedAllocas
-		       << " address-taken locals moved to explored memory\n";
-		for (const auto &u : stats.unsupported)
-			errs() << "dpor-instrument: warning: NOT explored: " << u << "\n";
+		errs() << "dpor-instrument: " << stats.loads << " atomic loads, " << stats.stores
+		       << " atomic stores, " << stats.naLoads << " plain loads, " << stats.naStores
+		       << " plain stores, " << stats.rmws << " atomicrmw, " << stats.cmpxchgs
+		       << " cmpxchg, " << stats.fences << " fences instrumented; "
+		       << stats.localAccesses << " thread-local accesses left alone; "
+		       << stats.movedAllocas << " address-taken locals moved to explored memory\n";
+	}
+	for (const auto &u : stats.unsupported)
+		errs() << "dpor-instrument: warning: NOT explored: " << u << "\n";
+	if (strict && !stats.unsupported.empty()) {
+		errs() << "dpor-instrument: error: --strict set and " << stats.unsupported.size()
+		       << " unsupported operation(s) were encountered\n";
+		return 1;
 	}
 	return 0;
 }

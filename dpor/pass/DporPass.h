@@ -18,7 +18,8 @@
 #include <vector>
 
 struct DporStats {
-	unsigned loads = 0, stores = 0, rmws = 0, cmpxchgs = 0; /* rewritten into hooks */
+	unsigned loads = 0, stores = 0, naLoads = 0, naStores = 0, rmws = 0, cmpxchgs = 0,
+		 fences = 0; /* rewritten into hooks */
 	unsigned localAccesses = 0;   /* left alone: non-escaping stack slot, TLS, constant */
 	unsigned movedAllocas = 0;    /* address-taken locals moved to the explored arena */
 	std::vector<std::string> unsupported; /* accesses left native although they may be shared */

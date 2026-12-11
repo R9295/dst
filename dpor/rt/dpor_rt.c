@@ -30,10 +30,17 @@
 #include <asm/prctl.h>
 
 #define DPOR_STACK_SIZE (1024UL * 1024)	      /* per thread (thread 0 uses the process stack) */
-#define DPOR_ARENA_SIZE (2UL * 1024 * 1024)   /* per thread: malloc + address-taken locals */
-#define DPOR_MAIN_STACK (4UL * 1024 * 1024)   /* explored part of thread 0's stack */
+#define DPOR_ARENA_SIZE (4UL * 1024 * 1024)   /* per thread: malloc + address-taken locals */
+#define DPOR_MAIN_STACK (8UL * 1024 * 1024)   /* explored part of thread 0's stack */
 #define DPOR_TCB_SIZE 4096UL		      /* bytes of libc's thread descriptor we clone */
 #define DPOR_MAX_ATEXIT 16
+
+extern const int __dpor_no_na_mode __attribute__((weak));
+extern const int __dpor_no_uninit_mode __attribute__((weak));
+extern const struct dpor_loc __dpor_locs[] __attribute__((weak));
+extern const uint32_t __dpor_num_locs __attribute__((weak));
+extern void __call_tls_dtors(void) __attribute__((weak));
+extern void __nptl_deallocate_tsd(void) __attribute__((weak));
 
 enum { FIBER_UNUSED = 0, FIBER_CREATED, FIBER_STARTED };
 
@@ -54,8 +61,18 @@ static char *stacks;
 static char *arena;
 static char *tls_area;
 static uint64_t tls_slot_size, tls_tcb_off, tls_image_size;
+static char main_tcb_snapshot[DPOR_TCB_SIZE];
+static uint64_t main_tcb_addr;
 static uint64_t arena_used[DPOR_MAX_THREADS];
+
+__attribute__((constructor(101)))
+static void dpor_capture_pristine_tcb(void)
+{
+	if (syscall(SYS_arch_prctl, ARCH_GET_FS, &main_tcb_addr) == 0 && main_tcb_addr != 0)
+		memcpy(main_tcb_snapshot, (const char *)main_tcb_addr, DPOR_TCB_SIZE);
+}
 static uintptr_t region_lo[DPOR_MAX_REGIONS], region_len[DPOR_MAX_REGIONS];
+static int num_regions;
 
 static void (*atexit_fns[DPOR_MAX_ATEXIT])(void);
 static int atexit_cnt;
@@ -108,7 +125,9 @@ static void __attribute__((noreturn)) die(const char *msg)
 
 /* Rust: >0 while the thread is inside the standard library's own machinery */
 static int internal_depth[DPOR_MAX_THREADS];
+static uint32_t pending_loc[DPOR_MAX_THREADS];
 
+void __dpor_set_loc(uint32_t loc) { pending_loc[cur] = loc; }
 void __dpor_internal(int delta) { internal_depth[cur] += delta; }
 int __dpor_user_enter(void)
 {
@@ -119,14 +138,19 @@ int __dpor_user_enter(void)
 }
 void __dpor_user_leave(int old) { internal_depth[cur] = old; }
 
+static inline int in_explored_region(uintptr_t a)
+{
+	for (int i = 0; i < num_regions; i++)
+		if (a - region_lo[i] < region_len[i])
+			return 1;
+	return 0;
+}
+
 static inline int explored(uintptr_t a)
 {
 	if (!dpor_on || internal_depth[cur])
 		return 0;
-	for (int i = 0; i < DPOR_MAX_REGIONS; i++)
-		if (a - region_lo[i] < region_len[i])
-			return 1;
-	return 0;
+	return in_explored_region(a);
 }
 
 /*
@@ -136,6 +160,9 @@ static inline int explored(uintptr_t a)
 static uint64_t dpor_event(uint64_t desc, uint64_t a, uint64_t b, uint64_t c)
 {
 	int me = cur;
+	if (DPOR_DESC_LOC(desc) == 0 && pending_loc[me] != 0)
+		desc = DPOR_DESC_WITH_LOC(desc, pending_loc[me]);
+	pending_loc[me] = 0;
 	uint64_t next = hc4(DPOR_HC_EVENT, desc, a, b, c);
 
 	if (next >= DPOR_MAX_THREADS || fibers[next].state == FIBER_UNUSED)
@@ -156,11 +183,23 @@ static void __attribute__((noreturn)) thread_finish(uint64_t retval)
 	die("a finished thread was scheduled again");
 }
 
+static void run_tls_dtors(void)
+{
+	if (cur == 0)
+		return;
+	if (&__call_tls_dtors)
+		__call_tls_dtors();
+	if (&__nptl_deallocate_tsd)
+		__nptl_deallocate_tsd();
+}
+
 static void fiber_entry(void)
 {
 	struct fiber *f = &fibers[cur];
+	void *ret = f->start(f->arg);
 
-	thread_finish((uint64_t)(uintptr_t)f->start(f->arg));
+	run_tls_dtors();
+	thread_finish((uint64_t)(uintptr_t)ret);
 }
 
 /* ------------------------------------------------------------------------------------ */
@@ -220,17 +259,18 @@ static uint64_t rmw_apply(unsigned op, uint64_t old, uint64_t val, unsigned size
 }
 
 /* desc carries size | ordering << 8 (| operation << 16, or failure ordering and weak flag) */
-uint64_t __dpor_load(const void *p, uint32_t desc)
+uint64_t __dpor_load(const void *p, uint32_t desc, uint32_t loc)
 {
 	unsigned size = desc & 0xff;
 
 	if (!explored((uintptr_t)p))
 		return mem_get(p, size);
-	return dpor_event(DPOR_DESC(DPOR_OP_LOAD, size, (desc >> 8) & 0xff, 0, 0),
-			  (uint64_t)(uintptr_t)p, 0, 0);
+	return dpor_event(
+		DPOR_DESC_WITH_LOC(DPOR_DESC(DPOR_OP_LOAD, size, (desc >> 8) & 0xff, 0, 0), loc),
+		(uint64_t)(uintptr_t)p, 0, 0);
 }
 
-void __dpor_store(void *p, uint64_t val, uint32_t desc)
+void __dpor_store(void *p, uint64_t val, uint32_t desc, uint32_t loc)
 {
 	unsigned size = desc & 0xff;
 
@@ -238,8 +278,27 @@ void __dpor_store(void *p, uint64_t val, uint32_t desc)
 		mem_put(p, size, val);
 		return;
 	}
-	dpor_event(DPOR_DESC(DPOR_OP_STORE, size, (desc >> 8) & 0xff, 0, 0), (uint64_t)(uintptr_t)p,
-		   val & mask_of(size), 0);
+	dpor_event(
+		DPOR_DESC_WITH_LOC(DPOR_DESC(DPOR_OP_STORE, size, (desc >> 8) & 0xff, 0, 0), loc),
+		(uint64_t)(uintptr_t)p, val & mask_of(size), 0);
+}
+
+void __dpor_na_load(const void *p, uint64_t len, uint32_t loc)
+{
+	if (len == 0 || !explored((uintptr_t)p))
+		return;
+	dpor_event(
+		DPOR_DESC_WITH_LOC(DPOR_DESC(DPOR_OP_NA_LOAD, 0, DPOR_ORD_PLAIN, 0, 0), loc),
+		(uint64_t)(uintptr_t)p, len, 0);
+}
+
+void __dpor_na_store(void *p, uint64_t len, uint32_t loc)
+{
+	if (len == 0 || !explored((uintptr_t)p))
+		return;
+	dpor_event(
+		DPOR_DESC_WITH_LOC(DPOR_DESC(DPOR_OP_NA_STORE, 0, DPOR_ORD_PLAIN, 0, 0), loc),
+		(uint64_t)(uintptr_t)p, len, 0);
 }
 
 /*
@@ -273,12 +332,14 @@ static void note_lock_word(const void *p)
 		lock_words[lock_count++] = (uintptr_t)p;
 }
 
-uint64_t __dpor_rmw(void *p, uint64_t val, uint32_t desc)
+uint64_t __dpor_rmw(void *p, uint64_t val, uint32_t desc, uint32_t loc)
 {
 	unsigned size = desc & 0xff, op = (desc >> 16) & 0xff;
 
-	if (size == 4 && op == DPOR_RMW_XCHG && (uint32_t)val == 0 && explored((uintptr_t)p) &&
-	    is_lock_word(p) && *(const uint32_t *)p == 1) {
+	if (size == 4 && op == DPOR_RMW_XCHG && (uint32_t)val == 0 && dpor_on &&
+	    in_explored_region((uintptr_t)p) && is_lock_word(p) && *(const uint32_t *)p == 1) {
+		if (loc)
+			pending_loc[cur] = loc;
 		mutex_op(DPOR_OP_MUTEX_UNLOCK, p);
 		return 1; /* was locked, nobody to wake */
 	}
@@ -287,8 +348,9 @@ uint64_t __dpor_rmw(void *p, uint64_t val, uint32_t desc)
 		mem_put(p, size, rmw_apply(op, old, val, size));
 		return old;
 	}
-	return dpor_event(DPOR_DESC(DPOR_OP_RMW, size, (desc >> 8) & 0xff, op, 0),
-			  (uint64_t)(uintptr_t)p, val & mask_of(size), 0);
+	return dpor_event(
+		DPOR_DESC_WITH_LOC(DPOR_DESC(DPOR_OP_RMW, size, (desc >> 8) & 0xff, op, 0), loc),
+		(uint64_t)(uintptr_t)p, val & mask_of(size), 0);
 }
 
 /* Returned in RAX:RDX, which is how the pass's { i64, i64 } comes back as well */
@@ -297,14 +359,18 @@ struct dpor_cas_ret {
 	uint64_t ok;
 };
 
-struct dpor_cas_ret __dpor_cas(void *p, uint64_t expected, uint64_t desired, uint32_t desc)
+struct dpor_cas_ret __dpor_cas(void *p, uint64_t expected, uint64_t desired, uint32_t desc,
+			       uint32_t loc)
 {
 	unsigned size = desc & 0xff;
 	struct dpor_cas_ret ret;
 
 	expected &= mask_of(size);
 	desired &= mask_of(size);
-	if (size == 4 && expected == 0 && desired == 1 && explored((uintptr_t)p) && is_lock_word(p)) {
+	if (size == 4 && expected == 0 && desired == 1 && dpor_on &&
+	    in_explored_region((uintptr_t)p) && is_lock_word(p)) {
+		if (loc)
+			pending_loc[cur] = loc;
 		ret.ok = mutex_op(DPOR_OP_MUTEX_TRYLOCK, p) == 0;
 		ret.old = ret.ok ? 0 : 1;
 		return ret;
@@ -316,11 +382,63 @@ struct dpor_cas_ret __dpor_cas(void *p, uint64_t expected, uint64_t desired, uin
 			mem_put(p, size, desired);
 		return ret;
 	}
-	ret.old = dpor_event(DPOR_DESC(DPOR_OP_CAS, size, (desc >> 8) & 0xff, (desc >> 16) & 0xff,
-				       (desc >> 24) & 1),
-			     (uint64_t)(uintptr_t)p, expected, desired);
+	ret.old = dpor_event(
+		DPOR_DESC_WITH_LOC(DPOR_DESC(DPOR_OP_CAS, size, (desc >> 8) & 0xff,
+					     (desc >> 16) & 0xff, (desc >> 24) & 1),
+				   loc),
+		(uint64_t)(uintptr_t)p, expected, desired);
 	ret.ok = slots[cur].r2;
 	return ret;
+}
+
+void __dpor_fence(uint32_t ord, uint32_t loc)
+{
+	if (!dpor_on || internal_depth[cur])
+		return;
+	dpor_event(DPOR_DESC_WITH_LOC(DPOR_DESC(DPOR_OP_FENCE, 0, ord & 0xff, 0, 0), loc), 0, 0, 0);
+}
+
+static uint64_t norm_align(uint64_t align)
+{
+	uint64_t a = 16;
+
+	if (align <= 16)
+		return 16;
+	while (a < align && a < (1ULL << 30))
+		a <<= 1;
+	return a;
+}
+
+static void *arena_alloc_raw(uint64_t size, uint64_t align)
+{
+	uint64_t off;
+
+	if (!arena)
+		die("allocation before the runtime was initialised");
+	align = norm_align(align);
+	if (size == 0)
+		size = 1;
+	if (arena_used[cur] > DPOR_ARENA_SIZE || align - 1 > DPOR_ARENA_SIZE - arena_used[cur])
+		die("per-thread arena exhausted (DPOR_ARENA_SIZE)");
+	off = (arena_used[cur] + align - 1) & ~(align - 1);
+	if (size > DPOR_ARENA_SIZE - off)
+		die("per-thread arena exhausted (DPOR_ARENA_SIZE)");
+	arena_used[cur] = off + size;
+	return arena + (uint64_t)cur * DPOR_ARENA_SIZE + off;
+}
+
+static void report_alloc(void *p, uint64_t size, uint64_t align, unsigned flags)
+{
+	if (!dpor_on)
+		return;
+	if (size == 0)
+		size = 1;
+	/* When --skip-std-internals suppresses std's own initializing stores, mark the
+	 * allocation initialized at creation so user reads do not hit false uninit errors. */
+	if (internal_depth[cur] > 0)
+		flags |= DPOR_ALLOC_ZERO;
+	dpor_event(DPOR_DESC(DPOR_OP_ALLOC, 0, 0, flags, 0), (uint64_t)(uintptr_t)p, size,
+		   norm_align(align));
 }
 
 /*
@@ -329,21 +447,19 @@ struct dpor_cas_ret __dpor_cas(void *p, uint64_t expected, uint64_t desired, uin
  * (GenMC identifies memory by address across executions) and no address is ever reused
  * within one execution.
  */
-void *__dpor_alloc(uint64_t size, uint64_t align)
+void *__dpor_alloc(uint64_t size, uint64_t align, uint32_t loc)
 {
-	uint64_t off;
+	uint64_t sz = size ? size : 1;
+	uint64_t al = norm_align(align);
+	void *p;
 
 	if (!arena)
-		die("allocation before the runtime was initialised");
-	if (align < 16)
-		align = 16;
-	off = (arena_used[cur] + align - 1) & ~(align - 1);
-	if (size == 0)
-		size = 1;
-	if (off + size > DPOR_ARENA_SIZE)
-		die("per-thread arena exhausted (DPOR_ARENA_SIZE)");
-	arena_used[cur] = off + size;
-	return arena + (uint64_t)cur * DPOR_ARENA_SIZE + off;
+		return aligned_alloc(al, (sz + al - 1) & ~(al - 1));
+	p = arena_alloc_raw(sz, al);
+	if (loc)
+		pending_loc[cur] = loc;
+	report_alloc(p, sz, al, 0 /* SD_Automatic */);
+	return p;
 }
 
 /* ------------------------------------------------------------------------------------ */
@@ -360,42 +476,73 @@ extern const Elf64_Ehdr __ehdr_start;
 static void tls_setup(void)
 {
 	const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)&__ehdr_start + __ehdr_start.e_phoff);
-	uint64_t align = 64, memsz = 0;
+	uint64_t align = 1, memsz = 0, filesz = 0, tls_vaddr = 0;
+	uintptr_t load_bias = 0;
+	int have_load_bias = 0;
 
 	for (int i = 0; i < __ehdr_start.e_phnum; i++) {
+		if (ph[i].p_type == PT_LOAD && ph[i].p_offset == 0 && !have_load_bias) {
+			load_bias = (uintptr_t)&__ehdr_start - (uintptr_t)ph[i].p_vaddr;
+			have_load_bias = 1;
+		}
 		if (ph[i].p_type != PT_TLS)
 			continue;
 		memsz = ph[i].p_memsz;
+		filesz = ph[i].p_filesz;
+		tls_vaddr = ph[i].p_vaddr;
 		if (ph[i].p_align > align)
 			align = ph[i].p_align;
 	}
-	tls_image_size = (memsz + align - 1) & ~(align - 1);
-	tls_tcb_off = (tls_image_size + 4095) & ~4095UL;
+	/* x86-64 Variant II TLS: static TLS variables sit at [fsbase - tls_image_size, fsbase),
+	 * with .tdata (filesz bytes) at the start and .tbss zero-padded after it. */
+	tls_image_size = memsz ? ((memsz + align - 1) & ~(align - 1)) : 0;
+	tls_tcb_off = tls_image_size ? ((tls_image_size + 4095) & ~4095UL) : 4096UL;
 	tls_slot_size = tls_tcb_off + DPOR_TCB_SIZE;
 	tls_area = mmap(NULL, DPOR_MAX_THREADS * tls_slot_size, PROT_READ | PROT_WRITE,
 			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (tls_area == MAP_FAILED)
 		die("mmap failed");
-	/* Slot 0 keeps a pristine copy of the main thread's block, taken before the test runs */
+	/* Slot 0 holds the pristine template for newly spawned fibers: ELF PT_TLS (.tdata +
+	 * zeroed .tbss) rather than thread 0's possibly mutated runtime TLS, plus the initial
+	 * libc TCB header captured before main / std::rt::lang_start runs. */
 	syscall(SYS_arch_prctl, ARCH_GET_FS, &fibers[0].fsbase);
-	memcpy(tls_area + tls_tcb_off - tls_image_size, (char *)fibers[0].fsbase - tls_image_size,
-	       tls_image_size + DPOR_TCB_SIZE);
+	if (filesz > 0 && tls_image_size >= filesz)
+		memcpy(tls_area + tls_tcb_off - tls_image_size,
+		       (const char *)(load_bias + tls_vaddr), filesz);
+	memcpy(tls_area + tls_tcb_off,
+	       main_tcb_addr ? main_tcb_snapshot : (const char *)fibers[0].fsbase, DPOR_TCB_SIZE);
 }
 
 static uint64_t tls_new(uint64_t tid)
 {
 	char *tcb = tls_area + tid * tls_slot_size + tls_tcb_off;
+	uint64_t src_base = main_tcb_addr ? main_tcb_addr : fibers[0].fsbase;
+	uint64_t dst_base = (uint64_t)(uintptr_t)tcb;
+	uint64_t *words = (uint64_t *)tcb;
 
 	memcpy(tcb - tls_image_size, tls_area + tls_tcb_off - tls_image_size,
 	       tls_image_size + DPOR_TCB_SIZE);
-	*(uint64_t *)(tcb + 0x00) = (uint64_t)(uintptr_t)tcb; /* tcbhead_t.tcb */
-	*(uint64_t *)(tcb + 0x10) = (uint64_t)(uintptr_t)tcb; /* tcbhead_t.self */
-	return (uint64_t)(uintptr_t)tcb;
+	/* Relocate self-referential pointers inside the cloned TCB (tcbhead_t.tcb/self,
+	 * glibc's pthread.specific[0] -> &specific_1stblock[0], robust list head, etc.). */
+	for (size_t i = 0; i < DPOR_TCB_SIZE / sizeof(uint64_t); i++) {
+		if (words[i] >= src_base && words[i] < src_base + DPOR_TCB_SIZE)
+			words[i] = dst_base + (words[i] - src_base);
+	}
+	*(uint64_t *)(tcb + 0x00) = dst_base; /* tcbhead_t.tcb */
+	*(uint64_t *)(tcb + 0x10) = dst_base; /* tcbhead_t.self */
+	return dst_base;
 }
 
-void *__VERIFIER_malloc(size_t size) { return __dpor_alloc(size, 16); }
-void *__VERIFIER_malloc_aligned(size_t align, size_t size) { return __dpor_alloc(size, align); }
-void __VERIFIER_free(void *p) { (void)p; }
+static void *heap_alloc(uint64_t size, uint64_t align, unsigned flags);
+
+void *__VERIFIER_malloc(size_t size) { return heap_alloc(size, 16, 0); }
+void *__VERIFIER_malloc_aligned(size_t align, size_t size) { return heap_alloc(size, align, 0); }
+void __VERIFIER_free(void *p)
+{
+	if (!p || !dpor_on)
+		return;
+	dpor_event(DPOR_DESC(DPOR_OP_FREE, 0, 0, 0, 0), (uint64_t)(uintptr_t)p, 0, 0);
+}
 
 int __VERIFIER_thread_create(const void *attr, void *(*start)(void *), void *arg)
 {
@@ -433,7 +580,11 @@ void *__VERIFIER_thread_join(long tid)
 					     (uint64_t)tid, 0, 0);
 }
 
-void __VERIFIER_thread_exit(void *retval) { thread_finish((uint64_t)(uintptr_t)retval); }
+void __VERIFIER_thread_exit(void *retval)
+{
+	run_tls_dtors();
+	thread_finish((uint64_t)(uintptr_t)retval);
+}
 
 long __VERIFIER_thread_self(void) { return cur; }
 
@@ -470,7 +621,9 @@ static int mutex_op(unsigned op, void *m)
 {
 	uint32_t *word = m;
 
-	if (explored((uintptr_t)m)) {
+	/* Once DPOR is active, always route explored mutexes through GenMC regardless of
+	 * internal_depth: mixing GenMC lock/futex_wait with guest-RAM-only unlocks deadlocks. */
+	if (dpor_on && in_explored_region((uintptr_t)m)) {
 		int r = (int)dpor_event(DPOR_DESC(op, 4, DPOR_ORD_SEQ_CST, 0, 0),
 					(uint64_t)(uintptr_t)m, 0, 0);
 
@@ -559,6 +712,10 @@ static void dpor_init(void)
 		     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (stacks == MAP_FAILED || arena == MAP_FAILED)
 		die("mmap failed");
+	/* Place a 4 KiB PROT_NONE guard page at the bottom of every fiber stack so overflows
+	 * trap with SIGSEGV instead of silently corrupting an adjacent fiber's stack. */
+	for (int i = 0; i < DPOR_MAX_THREADS; i++)
+		(void)mprotect(stacks + (size_t)i * DPOR_STACK_SIZE, 4096, PROT_NONE);
 
 	region_lo[0] = (uintptr_t)__data_start;
 	region_len[0] = (uintptr_t)(_end - __data_start);
@@ -569,11 +726,28 @@ static void dpor_init(void)
 	init.version = DPOR_ABI_VERSION;
 	init.max_threads = DPOR_MAX_THREADS;
 	init.slots = (uint64_t)(uintptr_t)slots;
+	init.arena_start = (uint64_t)(uintptr_t)arena;
+	init.arena_size = DPOR_MAX_THREADS * DPOR_ARENA_SIZE;
+	if (&__dpor_no_na_mode && __dpor_no_na_mode)
+		init.flags |= DPOR_INIT_FLAG_NO_NA;
+	if (&__dpor_no_uninit_mode && __dpor_no_uninit_mode)
+		init.flags |= DPOR_INIT_FLAG_NO_UNINIT;
+	if (&__dpor_num_locs && &__dpor_locs && __dpor_num_locs > 0) {
+		init.locs = (uint64_t)(uintptr_t)__dpor_locs;
+		init.num_locs = __dpor_num_locs;
+	}
 	/* Stacks too: Rust keeps atomics and locks in locals (shared through thread::scope) */
 	region_lo[2] = (uintptr_t)stacks;
 	region_len[2] = DPOR_MAX_THREADS * DPOR_STACK_SIZE;
-	region_lo[3] = ((uintptr_t)__builtin_frame_address(0) & ~4095UL) + 4096 - DPOR_MAIN_STACK;
-	region_len[3] = DPOR_MAIN_STACK;
+	{
+		/* Cover the entire 8 MiB main stack up to DetHV's GUEST_STACK_TOP (including argv) */
+		uintptr_t sp_page = ((uintptr_t)__builtin_frame_address(0) + 4095UL) & ~4095UL;
+		uintptr_t stack_top = 0x00007FFFFFF00000UL;
+		if (sp_page > stack_top || stack_top - sp_page > DPOR_MAIN_STACK)
+			stack_top = sp_page + 65536UL;
+		region_lo[3] = stack_top - DPOR_MAIN_STACK;
+		region_len[3] = DPOR_MAIN_STACK;
+	}
 	/* Thread-local storage as well: parking_lot parks a thread on a word in its TLS that
 	 * other threads write to wake it */
 	tls_setup();
@@ -581,10 +755,18 @@ static void dpor_init(void)
 	region_len[4] = DPOR_MAX_THREADS * tls_slot_size;
 	region_lo[5] = (uintptr_t)fibers[0].fsbase - tls_image_size;
 	region_len[5] = tls_image_size;
-	init.num_regions = 6;
-	for (int i = 0; i < 6; i++) {
-		init.regions[i].start = region_lo[i];
-		init.regions[i].size = region_len[i];
+	num_regions = 6;
+	/* Static explored regions sent to GenMC (arena is tracked dynamically via DPOR_OP_ALLOC) */
+	{
+		uint32_t nr = 0;
+		for (int i = 0; i < num_regions; i++) {
+			if (i == 1 || region_len[i] == 0)
+				continue;
+			init.regions[nr].start = region_lo[i];
+			init.regions[nr].size = region_len[i];
+			nr++;
+		}
+		init.num_regions = nr;
 	}
 	if (hc4(DPOR_HC_INIT, (uint64_t)(uintptr_t)&init, sizeof(init), 0, 0) != 0)
 		die("the hypervisor did not accept DPOR_HC_INIT (run this binary with dethv-dpor)");
@@ -617,7 +799,10 @@ int main(int argc, char **argv, char **envp)
 int __dpor_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *),
 			  void *arg)
 {
-	*thread = (pthread_t)__VERIFIER_thread_create(attr, start, arg);
+	pthread_t tid = (pthread_t)__VERIFIER_thread_create(attr, start, arg);
+
+	__dpor_na_store(thread, sizeof(*thread), 0);
+	*thread = tid;
 	return 0;
 }
 
@@ -625,8 +810,10 @@ int __dpor_pthread_join(pthread_t thread, void **retval)
 {
 	void *r = __VERIFIER_thread_join((long)thread);
 
-	if (retval)
+	if (retval) {
+		__dpor_na_store(retval, sizeof(*retval), 0);
 		*retval = r;
+	}
 	return 0;
 }
 
@@ -650,20 +837,23 @@ static inline int in_arena(const void *p)
 	return arena && (uintptr_t)p - (uintptr_t)arena < DPOR_MAX_THREADS * DPOR_ARENA_SIZE;
 }
 
-static void *heap_alloc(uint64_t size, uint64_t align)
+static void *heap_alloc(uint64_t size, uint64_t align, unsigned flags)
 {
 	char *base;
 	struct heap_hdr *h;
+	uint64_t sz = size ? size : 1;
 
-	if (align < 16)
-		align = 16;
-	base = __dpor_alloc(size + align, align);
+	align = norm_align(align);
+	if (sz > UINT64_MAX - align)
+		die("allocation size overflow");
+	base = arena_alloc_raw(sz + align, align);
 	h = (struct heap_hdr *)(base + align - sizeof(*h));
 	h->size = size;
+	report_alloc(base + align, sz, align, DPOR_ALLOC_HEAP | flags);
 	return base + align;
 }
 
-void *__dpor_malloc(size_t size) { return arena ? heap_alloc(size, 16) : malloc(size); }
+void *__dpor_malloc(size_t size) { return arena ? heap_alloc(size, 16, 0) : malloc(size); }
 
 void *__dpor_calloc(size_t n, size_t size)
 {
@@ -671,31 +861,40 @@ void *__dpor_calloc(size_t n, size_t size)
 		return calloc(n, size);
 	if (size && n > (size_t)-1 / size)
 		return NULL;
-	return heap_alloc(n * size, 16); /* arena memory is fresh, hence zero */
+	return heap_alloc(n * size, 16, DPOR_ALLOC_ZERO); /* arena memory is fresh, hence zero */
 }
 
 void *__dpor_aligned_alloc(size_t align, size_t size)
 {
-	return arena ? heap_alloc(size, align) : aligned_alloc(align, size);
+	return arena ? heap_alloc(size, align, 0) : aligned_alloc(align, size);
 }
 
 int __dpor_posix_memalign(void **out, size_t align, size_t size)
 {
 	if (!arena)
 		return posix_memalign(out, align, size);
-	*out = heap_alloc(size, align);
+	if (align < sizeof(void *) || (align & (align - 1)) != 0)
+		return EINVAL;
+	__dpor_na_store(out, sizeof(*out), 0);
+	*out = heap_alloc(size, align, 0);
 	return 0;
 }
 
 void __dpor_free(void *p)
 {
-	if (p && !in_arena(p))
+	if (!p)
+		return;
+	if (!in_arena(p)) {
 		free(p);
+		return;
+	}
+	if (dpor_on && !internal_depth[cur])
+		dpor_event(DPOR_DESC(DPOR_OP_FREE, 0, 0, 0, 0), (uint64_t)(uintptr_t)p, 0, 0);
 }
 
 void *__dpor_realloc(void *p, size_t size)
 {
-	uint64_t old;
+	uint64_t old, copy;
 	void *q;
 
 	if (!p)
@@ -703,27 +902,59 @@ void *__dpor_realloc(void *p, size_t size)
 	if (!in_arena(p))
 		return realloc(p, size);
 	old = ((struct heap_hdr *)p - 1)->size;
-	q = heap_alloc(size, 16);
-	memcpy(q, p, old < size ? old : size);
+	q = heap_alloc(size, 16, 0);
+	copy = old < size ? old : size;
+	if (copy > 0) {
+		__dpor_na_load(p, copy, 0);
+		__dpor_na_store(q, copy, 0);
+		memcpy(q, p, copy);
+	}
+	__dpor_free(p);
 	return q;
+}
+
+pid_t __dpor_gettid(void) { return (pid_t)(1000 + cur); }
+
+void *__dpor_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+{
+	void *p = mmap(addr, len, prot, flags, fd, off);
+
+	if (p != MAP_FAILED && dpor_on && (flags & MAP_ANONYMOUS) && (prot & PROT_WRITE) &&
+	    len > 0) {
+		size_t aligned = (len + 4095UL) & ~4095UL;
+		if (num_regions < DPOR_MAX_REGIONS) {
+			region_lo[num_regions] = (uintptr_t)p;
+			region_len[num_regions] = aligned;
+			num_regions++;
+		}
+		report_alloc(p, aligned, 4096, DPOR_ALLOC_HEAP | DPOR_ALLOC_ZERO);
+	}
+	return p;
+}
+
+void *__dpor_mmap64(void *addr, size_t len, int prot, int flags, int fd, int64_t off)
+{
+	return __dpor_mmap(addr, len, prot, flags, fd, (off_t)off);
 }
 
 /*
  * futex(FUTEX_WAIT, addr, expected) is modelled as "this thread continues once *addr no
  * longer holds `expected`"; wake-ups then need no modelling at all.
  */
-static void futex_wait(uint32_t *addr, uint32_t expected)
+static void futex_wait_flags(uint32_t *addr, uint32_t expected, unsigned flags)
 {
-	dpor_event(DPOR_DESC(DPOR_OP_FUTEX_WAIT, 4, DPOR_ORD_SEQ_CST, 0, 0), (uint64_t)(uintptr_t)addr,
-		   expected, 0);
+	dpor_event(DPOR_DESC(DPOR_OP_FUTEX_WAIT, 4, DPOR_ORD_SEQ_CST, flags, 0),
+		   (uint64_t)(uintptr_t)addr, expected, 0);
 }
+
+static void futex_wait(uint32_t *addr, uint32_t expected) { futex_wait_flags(addr, expected, 0); }
 
 /*
  * Time. Nothing in an exploration takes real time, so a wait with a timeout would never
- * expire. The clock the program sees is the real one plus an offset; a sleep, or a timed
- * wait that is not woken, moves the offset forward by the time it would have taken.
+ * expire. Each thread tracks its own virtual clock offset so one thread's sleep does not
+ * spuriously expire another thread's timeout depending on exploration order.
  */
-static int64_t clock_offset_ns;
+static int64_t clock_offset_ns[DPOR_MAX_THREADS];
 
 int __dpor_clock_gettime(clockid_t clk, struct timespec *ts)
 {
@@ -732,7 +963,7 @@ int __dpor_clock_gettime(clockid_t clk, struct timespec *ts)
 
 	if (r != 0 || !dpor_on)
 		return r;
-	ns = (int64_t)ts->tv_sec * 1000000000LL + ts->tv_nsec + clock_offset_ns;
+	ns = (int64_t)ts->tv_sec * 1000000000LL + ts->tv_nsec + clock_offset_ns[cur];
 	ts->tv_sec = ns / 1000000000LL;
 	ts->tv_nsec = ns % 1000000000LL;
 	return 0;
@@ -742,7 +973,7 @@ int __dpor_nanosleep(const struct timespec *req, struct timespec *rem)
 {
 	if (!dpor_on)
 		return nanosleep(req, rem);
-	clock_offset_ns += (int64_t)req->tv_sec * 1000000000LL + req->tv_nsec;
+	clock_offset_ns[cur] += (int64_t)req->tv_sec * 1000000000LL + req->tv_nsec;
 	if (rem)
 		rem->tv_sec = rem->tv_nsec = 0;
 	return 0;
@@ -760,7 +991,7 @@ int __dpor_clock_nanosleep(clockid_t clk, int flags, const struct timespec *req,
 		ns -= (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
 	}
 	if (ns > 0)
-		clock_offset_ns += ns;
+		clock_offset_ns[cur] += ns;
 	if (rem)
 		rem->tv_sec = rem->tv_nsec = 0;
 	return 0;
@@ -768,28 +999,76 @@ int __dpor_clock_nanosleep(clockid_t clk, int flags, const struct timespec *req,
 
 int __dpor_sched_yield(void) { return 0; }
 
-/* A futex wait with a timeout: either the word has changed already, or the wait expires */
+/*
+ * A futex wait with a timeout: uses GenMC's handleOptional() to explore BOTH outcomes —
+ *   branch 0 (default): woken before timeout (waits until *addr != expected)
+ *   branch 1 (revisit): timed out (returns ETIMEDOUT if *addr == expected, advancing clock)
+ * Because GenMC allows at most one expanded Optional per execution, wait loops cannot spin
+ * forever on repeated ETIMEDOUT while both wake-before-timeout and timeout paths are explored.
+ */
 static long futex_wait_timed(uint32_t *addr, uint32_t expected, const struct timespec *to, int absolute,
 			     int realtime)
 {
-	uint32_t seen = (uint32_t)dpor_event(DPOR_DESC(DPOR_OP_LOAD, 4, DPOR_ORD_SEQ_CST, 0, 0),
-					     (uint64_t)(uintptr_t)addr, 0, 0);
 	int64_t ns = (int64_t)to->tv_sec * 1000000000LL + to->tv_nsec;
 
-	if (seen != expected) {
-		errno = EAGAIN;
-		return -1;
-	}
 	if (absolute) {
 		struct timespec now;
 
 		__dpor_clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
 		ns -= (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
 	}
+	if (ns > 0) {
+		uint64_t timed_out = dpor_event(DPOR_DESC(DPOR_OP_OPTIONAL, 0, 0, 0, 0), 0, 0, 0);
+
+		if (!timed_out) {
+			futex_wait_flags(addr, expected, DPOR_FUTEX_TIMED);
+			return 0;
+		}
+	}
+	{
+		uint32_t seen = (uint32_t)dpor_event(DPOR_DESC(DPOR_OP_LOAD, 4, DPOR_ORD_SEQ_CST, 0, 0),
+						     (uint64_t)(uintptr_t)addr, 0, 0);
+		if (seen != expected) {
+			errno = EAGAIN;
+			return -1;
+		}
+	}
 	if (ns > 0)
-		clock_offset_ns += ns;
+		clock_offset_ns[cur] += ns;
 	errno = ETIMEDOUT;
 	return -1;
+}
+
+/* Perform FUTEX_WAKE_OP's atomic modification of *uaddr2 using explored RMW/CAS. */
+static long futex_wake_op(uint32_t *uaddr2, uint32_t val3)
+{
+	unsigned op = (val3 >> 28) & 0xfU;
+	uint32_t oparg = (val3 >> 12) & 0xfffU;
+	uint32_t desc = 4 | (DPOR_ORD_SEQ_CST << 8);
+
+	if (op & 8U) { /* FUTEX_OP_OPARG_SHIFT */
+		oparg = 1U << (oparg & 31U);
+		op &= 7U;
+	}
+	switch (op) {
+	case 0: /* FUTEX_OP_SET */
+		__dpor_rmw(uaddr2, oparg, desc | (DPOR_RMW_XCHG << 16), 0);
+		return 0;
+	case 1: /* FUTEX_OP_ADD */
+		__dpor_rmw(uaddr2, oparg, desc | (DPOR_RMW_ADD << 16), 0);
+		return 0;
+	case 2: /* FUTEX_OP_OR */
+		__dpor_rmw(uaddr2, oparg, desc | (DPOR_RMW_OR << 16), 0);
+		return 0;
+	case 3: /* FUTEX_OP_ANDN */
+		__dpor_rmw(uaddr2, ~oparg, desc | (DPOR_RMW_AND << 16), 0);
+		return 0;
+	case 4: /* FUTEX_OP_XOR */
+		__dpor_rmw(uaddr2, oparg, desc | (DPOR_RMW_XOR << 16), 0);
+		return 0;
+	default:
+		die("unsupported FUTEX_WAKE_OP sub-operation");
+	}
 }
 
 long __dpor_syscall(long nr, ...)
@@ -802,6 +1081,9 @@ long __dpor_syscall(long nr, ...)
 		a[i] = va_arg(ap, long);
 	va_end(ap);
 
+	if (nr == SYS_gettid)
+		return (long)(1000 + cur);
+
 	if (nr == SYS_futex && dpor_on) {
 		int op = (int)a[1] & 0x7f;
 
@@ -811,8 +1093,23 @@ long __dpor_syscall(long nr, ...)
 							(const struct timespec *)a[3], op == 9,
 							((int)a[1] & 256 /* FUTEX_CLOCK_REALTIME */) != 0);
 			futex_wait((uint32_t *)a[0], (uint32_t)a[2]);
+			return 0;
 		}
-		return 0;
+		if (op == 1 /* FUTEX_WAKE */ || op == 10 /* FUTEX_WAKE_BITSET */ ||
+		    op == 3 /* FUTEX_REQUEUE */)
+			return 0;
+		if (op == 4 /* FUTEX_CMP_REQUEUE */) {
+			uint32_t seen = (uint32_t)__dpor_load((uint32_t *)a[0],
+							      4 | (DPOR_ORD_SEQ_CST << 8), 0);
+			if (seen != (uint32_t)a[5]) {
+				errno = EAGAIN;
+				return -1;
+			}
+			return 0;
+		}
+		if (op == 5 /* FUTEX_WAKE_OP */)
+			return futex_wake_op((uint32_t *)a[4], (uint32_t)a[5]);
+		die("unsupported futex operation in __dpor_syscall");
 	}
 	return syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
@@ -822,12 +1119,12 @@ void __dpor_futex_mutex_lock(uint32_t *state)
 {
 	const uint32_t desc = 4 | DPOR_ORD_ACQUIRE << 8 | DPOR_ORD_RELAXED << 16;
 
-	if (explored((uintptr_t)state) && is_lock_word(state)) {
+	if (dpor_on && in_explored_region((uintptr_t)state) && is_lock_word(state)) {
 		mutex_op(DPOR_OP_MUTEX_LOCK, state);
 		return;
 	}
 	for (;;) {
-		struct dpor_cas_ret r = __dpor_cas(state, 0, 1, desc);
+		struct dpor_cas_ret r = __dpor_cas(state, 0, 1, desc, 0);
 
 		if (r.ok)
 			return;
@@ -839,17 +1136,31 @@ struct dpor_rust_test {
 	const char *name;
 	uint64_t name_len;
 	void (*run)(void *result);
+	uint64_t flags; /* bit 0 = should_panic, bit 1 = ignore */
 };
 
 int __dpor_run_rust_test(int argc, char **argv, const struct dpor_rust_test *tests, uint64_t n)
 {
-	uint64_t result[8] = {0}; /* Result<(), String>, written through sret */
+	/* Result<(), String> written through sret([24 x i8]): Ok(()) stores -1 in word 0;
+	 * Err(String) writes a valid String whose word 0 (cap/ptr) is never ~0ULL. */
+	uint64_t result[8];
 	const char *want = argc > 1 ? argv[1] : "";
 	size_t len = strlen(want);
 
+	memset(result, 0, sizeof(result));
+	result[0] = ~0ULL;
 	for (uint64_t i = 0; i < n; i++) {
 		if (tests[i].name_len == len && memcmp(tests[i].name, want, len) == 0) {
 			tests[i].run(result);
+			if (tests[i].flags & 1ULL) {
+				__VERIFIER_assert_fail("test did not panic as expected",
+						       tests[i].name, 0);
+				return 1;
+			}
+			if (result[0] != ~0ULL) {
+				__VERIFIER_assert_fail("test returned Err", tests[i].name, 0);
+				return 1;
+			}
 			return 0;
 		}
 	}

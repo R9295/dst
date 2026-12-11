@@ -17,6 +17,16 @@
 #                              more than N times (as genmc -unroll; default: no bound).
 #                              Runs cut this way are counted and reported
 #   --disable-spin-assume      do not turn side-effect-free spin loops into assumes
+#   --noop-funs <name>         replace matching function body with a no-op before GlobalDCE (repeatable)
+#   --noop-threads <substr>    suppress pthread_create inside functions matching <substr> (repeatable)
+#   --track-from <fn>          defer snapshot and event tracking until entering <fn>
+#   --ram <MiB>                guest RAM in MiB (default: 256)
+#   --max-events <N>           max events per execution (default: 20000)
+#   --max-runs <N>             stop exploration after N runs
+#   --no-liveness              do not report non-terminating spinloops
+#   --no-lock-opt              disable lock IPR optimization
+#   --print-error-trace        print causal source trace on error
+#   --revisit-xray             print top source locations by spawned exploration branches
 #   --ignored                  run only #[ignore] tests
 #   --include-ignored          run both normal and #[ignore] tests
 #   --verbose                  show the explorer's full report for every test
@@ -29,17 +39,35 @@ llvm_config="${LLVM_CONFIG:-llvm-config-23}"
 bindir="$("$llvm_config" --bindir)"
 cc="${CC:-gcc}"
 
-model=sc; keep=(); verbose=0; filter=""; passflags=(); run_ignored=0; include_ignored=0
+model=sc; verbose=0; filter=""; passflags=(); runflags=(); run_ignored=0; include_ignored=0
 cargo_args=()
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--model) model="$2"; shift 2 ;;
-	--keep-going) keep=(--keep-going); shift ;;
+	--model=*) model="${1#*=}"; shift ;;
+	--keep-going) runflags+=(--keep-going); shift ;;
 	--skip-std-internals) passflags+=(-dpor-skip-std-internals); shift ;;
 	--skip-na) passflags+=(-dpor-skip-na); shift ;;
 	--strict) passflags+=(--strict); shift ;;
 	--unroll) passflags+=("--unroll=$2"); shift 2 ;;
+	--unroll=*) passflags+=("--unroll=${1#*=}"); shift ;;
 	--disable-spin-assume) passflags+=(--disable-spin-assume); shift ;;
+	--noop-funs) passflags+=("-dpor-noop-fun=$2"); shift 2 ;;
+	--noop-funs=*) passflags+=("-dpor-noop-fun=${1#*=}"); shift ;;
+	--noop-threads) passflags+=("-dpor-noop-thread=$2"); shift 2 ;;
+	--noop-threads=*) passflags+=("-dpor-noop-thread=${1#*=}"); shift ;;
+	--track-from) passflags+=("-dpor-track-from=$2"); shift 2 ;;
+	--track-from=*) passflags+=("-dpor-track-from=${1#*=}"); shift ;;
+	--ram) runflags+=(--ram "$2"); shift 2 ;;
+	--ram=*) runflags+=(--ram "${1#*=}"); shift ;;
+	--max-events) runflags+=(--max-events "$2"); shift 2 ;;
+	--max-events=*) runflags+=(--max-events "${1#*=}"); shift ;;
+	--max-runs) runflags+=(--max-runs "$2"); shift 2 ;;
+	--max-runs=*) runflags+=(--max-runs "${1#*=}"); shift ;;
+	--no-liveness) runflags+=(--no-liveness); shift ;;
+	--no-lock-opt) runflags+=(--no-lock-opt); shift ;;
+	--print-error-trace) runflags+=(--print-error-trace); shift ;;
+	--revisit-xray) runflags+=(--revisit-xray); shift ;;
 	--ignored) run_ignored=1; shift ;;
 	--include-ignored) include_ignored=1; shift ;;
 	--verbose) verbose=1; shift ;;
@@ -67,22 +95,139 @@ work="$target_dir/dpor-work"
 rm -rf "$work"; mkdir -p "$work"
 echo "==> Building test bitcode ($toolchain)"
 RUSTFLAGS="${flags[*]}" rustup run "$toolchain" cargo test --no-run \
-	--target x86_64-unknown-linux-gnu --target-dir "$target_dir" "${cargo_args[@]}" 2>&1 |
-	tee "$work/cargo.log"
+	--message-format=json-render-diagnostics \
+	--target x86_64-unknown-linux-gnu --target-dir "$target_dir" "${cargo_args[@]}" \
+	>"$work/cargo.json"
 
-# cargo names each test executable it built; its bitcode sits next to it
-mapfile -t bcs < <(sed -n 's/^ *Executable .*(\(.*\))$/\1.bc/p' "$work/cargo.log")
+# Extract test executables (.bc paths) and native static library link flags from Cargo JSON.
+python3 - "$work/cargo.json" "$target_dir/x86_64-unknown-linux-gnu/debug/build" "$cc" \
+	"$work/bcs.txt" "$work/linkflags.txt" <<'PY'
+import glob, json, os, subprocess, sys
+
+json_path, build_root, cc, bcs_out, link_out = sys.argv[1:6]
+bcs = []
+lib_dirs = []
+lib_names = []
+seen_dirs = set()
+seen_libs = set()
+skip_libs = {"c", "pthread", "dl", "rt", "m", "gcc_s", "gcc", "unwind", "util", "stdc++"}
+
+with open(json_path, "r", encoding="utf-8", errors="replace") as f:
+    for line in f:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+        reason = msg.get("reason")
+        if reason == "compiler-artifact":
+            exe = msg.get("executable")
+            prof = msg.get("profile") or {}
+            if exe and prof.get("test"):
+                bcs.append(exe + ".bc")
+        elif reason == "build-script-executed":
+            for p in msg.get("linked_paths") or []:
+                for pfx in ("native=", "all=", "dependency=", "framework="):
+                    if p.startswith(pfx):
+                        if pfx == "framework=":
+                            p = ""
+                        else:
+                            p = p[len(pfx):]
+                        break
+                if p and os.path.isdir(p) and p not in seen_dirs:
+                    seen_dirs.add(p)
+                    lib_dirs.append(p)
+            for lib in msg.get("linked_libs") or []:
+                if lib.startswith("dylib=") or lib.startswith("framework="):
+                    continue
+                if "=" in lib:
+                    lib = lib.split("=", 1)[1]
+                if ":" in lib:
+                    lib = lib.split(":", 1)[0]
+                if lib and lib not in skip_libs and lib not in seen_libs:
+                    seen_libs.add(lib)
+                    lib_names.append(lib)
+
+# Only link static archives that actually exist (avoid failing on dead dylib-only deps).
+resolved = []
+for d in lib_dirs:
+    resolved.append("-L" + d)
+
+static_libs = []
+for name in lib_names:
+    fname = f"lib{name}.a"
+    found = any(os.path.isfile(os.path.join(d, fname)) for d in lib_dirs)
+    if not found:
+        r = subprocess.run([cc, "-static", f"-print-file-name={fname}"],
+                           capture_output=True, text=True)
+        out = r.stdout.strip()
+        if out and out != fname and os.path.isfile(out):
+            found = True
+    if found:
+        static_libs.append("-l" + name)
+
+# Fallback: pick up any lib*.a built in target_dir/.../build/*/out not already listed.
+if os.path.isdir(build_root):
+    for a in sorted(glob.glob(os.path.join(build_root, "*", "out", "lib*.a"))):
+        base = os.path.basename(a)
+        stem = base[3:-2]
+        if stem not in seen_libs and stem not in skip_libs:
+            d = os.path.dirname(a)
+            if d not in seen_dirs:
+                seen_dirs.add(d)
+                resolved.append("-L" + d)
+            seen_libs.add(stem)
+            static_libs.append("-l" + stem)
+
+with open(bcs_out, "w", encoding="utf-8") as f:
+    for bc in bcs:
+        f.write(bc + "\n")
+
+with open(link_out, "w", encoding="utf-8") as f:
+    for item in resolved:
+        f.write(item + "\n")
+    if static_libs:
+        f.write("-Wl,--start-group\n")
+        for item in static_libs:
+            f.write(item + "\n")
+        f.write("-Wl,--end-group\n")
+PY
+
+mapfile -t bcs <"$work/bcs.txt"
+mapfile -t extra_link <"$work/linkflags.txt"
+
+cache_dir="$target_dir/dpor-cache"
+mkdir -p "$cache_dir"
+instr_timeout="${DPOR_INSTR_TIMEOUT:-300}"
 
 pass=0; fail=0; ignored=0; n=0
 for bc in "${bcs[@]}"; do
 	[ -f "$bc" ] || { echo "cargo-dpor: no bitcode at $bc" >&2; continue; }
 	n=$((n + 1)); stem="$work/bin$n"
-	echo "==> Instrumenting $(basename "$bc")"
-	"$build/dpor-instrument" --quiet -dpor-rust "${passflags[@]}" \
-		-dpor-tests-out="$stem.tests" -o "$stem.inst.ll" "$bc"
-	"$bindir/clang" -O1 -Wno-override-module -c -o "$stem.o" "$stem.inst.ll"
-	"$cc" -static -o "$stem.elf" "$stem.o" "$build/dpor_rt.o" -lm 2>"$stem.link.err" ||
-		{ cat "$stem.link.err" >&2; exit 1; }
+	cache_key=$(
+		{
+			sha256sum "$bc" "$build/dpor-instrument" "$build/dpor_rt.o"
+			printf '%s\0' "${passflags[@]}" "${extra_link[@]}"
+		} | sha256sum | awk '{print $1}'
+	)
+	cached_elf="$cache_dir/$cache_key.elf"
+	cached_tests="$cache_dir/$cache_key.tests"
+	if [ -x "$cached_elf" ] && [ -f "$cached_tests" ]; then
+		echo "==> Using cached $(basename "$bc") ($cache_key)"
+		cp "$cached_elf" "$stem.elf"
+		cp "$cached_tests" "$stem.tests"
+	else
+		echo "==> Instrumenting $(basename "$bc")"
+		timeout "$instr_timeout" "$build/dpor-instrument" --quiet -dpor-rust "${passflags[@]}" \
+			-dpor-tests-out="$stem.tests" -o "$stem.inst.bc" "$bc"
+		timeout "$instr_timeout" "$bindir/clang" -O1 -Wno-override-module -c -o "$stem.o" "$stem.inst.bc"
+		"$cc" -static -o "$stem.elf" "$stem.o" "$build/dpor_rt.o" "${extra_link[@]}" -lm 2>"$stem.link.err" ||
+			{ cat "$stem.link.err" >&2; exit 1; }
+		cp "$stem.elf" "$cached_elf"
+		cp "$stem.tests" "$cached_tests"
+	fi
 
 	while IFS=$'\t' read -r test meta expected_msg; do
 		[ -z "$filter" ] || [[ "$test" == *"$filter"* ]] || continue
@@ -107,7 +252,7 @@ for bc in "${bcs[@]}"; do
 		fi
 		log="$stem.$(echo "$test" | tr -c 'A-Za-z0-9_\n' '_').log"
 		rc=0
-		timeout "${DPOR_TEST_TIMEOUT:-600}" "$build/dethv-dpor" --model "$model" "${keep[@]}" \
+		timeout "${DPOR_TEST_TIMEOUT:-600}" "$build/dethv-dpor" --model "$model" "${runflags[@]}" \
 			"${extra[@]}" "$stem.elf" "$test" >"$log" 2>&1 || rc=$?
 		execs=$(grep -o 'complete executions explored: [0-9]*' "$log" | grep -o '[0-9]*$' || true)
 		blocked=$(grep -o 'blocked executions seen: [0-9]*' "$log" | grep -o '[0-9]*$' || true)

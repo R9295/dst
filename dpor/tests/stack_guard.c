@@ -15,7 +15,7 @@ static int __attribute__((noinline)) recurse(int n)
 static void *overflower(void *arg)
 {
 	(void)arg;
-	return (void *)(long)recurse(300); /* 300 * 4 KiB > 1 MiB fiber stack */
+	return (void *)(long)recurse(600); /* 600 * 4 KiB > 2 MiB fiber stack */
 }
 
 int main(void)

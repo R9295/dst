@@ -54,6 +54,18 @@ cl::opt<bool> skipStdInternals(
 cl::opt<std::string> testsOut("dpor-tests-out",
 			      cl::desc("Write the names of the discovered Rust tests to this file"),
 			      cl::value_desc("file"));
+cl::list<std::string> noopFuns(
+	"dpor-noop-fun",
+	cl::desc("Replace matching functions with an empty no-op body before GlobalDCE (repeatable)"),
+	cl::value_desc("name"));
+cl::list<std::string> noopThreads(
+	"dpor-noop-thread",
+	cl::desc("Suppress thread creation (pthread_create) while inside functions matching substr (repeatable)"),
+	cl::value_desc("substr"));
+cl::opt<std::string> trackFrom(
+	"dpor-track-from",
+	cl::desc("Defer DPOR snapshot and event tracking until entering the named function"),
+	cl::value_desc("fn"));
 
 /* Keep in sync with dpor_abi.h (GenMC's MemOrdering / RMWBinOp numbering) */
 auto ordCode(AtomicOrdering ord) -> unsigned
@@ -346,6 +358,9 @@ private:
 			    n == "__VERIFIER_free" || n == "__VERIFIER_mutex_init" ||
 			    n == "__VERIFIER_mutex_lock" || n == "__VERIFIER_mutex_trylock" ||
 			    n == "__VERIFIER_mutex_unlock" || n == "__VERIFIER_mutex_destroy" ||
+			    n == "__VERIFIER_mutex_lock_u8" ||
+			    n == "__VERIFIER_mutex_trylock_u8" ||
+			    n == "__VERIFIER_mutex_unlock_u8" ||
 			    n == "__VERIFIER_thread_create" || n == "__VERIFIER_thread_join" ||
 			    n == "__VERIFIER_thread_exit" || n == "__dpor_malloc" ||
 			    n == "__dpor_calloc" || n == "__dpor_realloc" || n == "__dpor_free" ||
@@ -463,8 +478,37 @@ private:
 			return true;
 		};
 
-		/* Find the basic block entered when `cx` fails (extractvalue(cx, 1) == false). */
-		auto findFailBlock = [](AtomicCmpXchgInst *cx) -> BasicBlock * {
+		/* Peel casts and insertvalue/extractvalue round-trips (Rust Result<{tag, old}>). */
+		auto unwrapAgg = [](Value *v) -> Value * {
+			for (unsigned depth = 0; depth < 12; ++depth) {
+				if (auto *ci = dyn_cast<CastInst>(v)) {
+					v = ci->getOperand(0);
+					continue;
+				}
+				if (auto *ev = dyn_cast<ExtractValueInst>(v);
+				    ev && ev->getNumIndices() == 1) {
+					unsigned idx = ev->getIndices()[0];
+					Value *agg = ev->getAggregateOperand();
+					bool peeled = false;
+					while (auto *iv = dyn_cast<InsertValueInst>(agg)) {
+						if (iv->getNumIndices() == 1 &&
+						    iv->getIndices()[0] == idx) {
+							v = iv->getInsertedValueOperand();
+							peeled = true;
+							break;
+						}
+						agg = iv->getAggregateOperand();
+					}
+					if (peeled)
+						continue;
+				}
+				break;
+			}
+			return v;
+		};
+
+		/* Find {failBB, predBB}: the block entered when `cx` fails, and its predecessor. */
+		auto findFailBlock = [&](AtomicCmpXchgInst *cx) -> std::pair<BasicBlock *, BasicBlock *> {
 			ExtractValueInst *okEv = nullptr;
 			for (auto *u : cx->users()) {
 				if (auto *ev = dyn_cast<ExtractValueInst>(u);
@@ -474,21 +518,45 @@ private:
 				}
 			}
 			if (!okEv)
-				return nullptr;
+				return {nullptr, nullptr};
 			CondBrInst *br = nullptr;
-			for (auto *u : okEv->users())
-				if (auto *b = dyn_cast<CondBrInst>(u)) {
-					br = b;
-					break;
+			SmallVector<Value *, 8> work{okEv};
+			SmallPtrSet<Value *, 8> seen{okEv};
+			while (!work.empty() && !br) {
+				Value *cur = work.pop_back_val();
+				for (auto *u : cur->users()) {
+					if (auto *b = dyn_cast<CondBrInst>(u)) {
+						br = b;
+						break;
+					}
+					if (auto *ci = dyn_cast<CastInst>(u);
+					    ci && seen.insert(ci).second)
+						work.push_back(ci);
 				}
+			}
 			if (!br)
-				return nullptr;
+				return {nullptr, nullptr};
 			BasicBlock *okBB = br->getSuccessor(0);
 			BasicBlock *failBB = br->getSuccessor(1);
 			/* Handle inlined atomic_compare_exchange_weak Result merge:
 			 * okBB jumps straight to failBB, where a PHI carries 0 (Ok) vs 1 (Err)
-			 * and a branch in failBB dispatches on it. */
+			 * and a branch or switch in failBB dispatches on it. */
 			if (okBB->getSingleSuccessor() == failBB && okBB->size() <= 2) {
+				auto matchTagPhi = [&](Value *v) -> ConstantInt * {
+					auto *phi = dyn_cast<PHINode>(unwrapAgg(v));
+					if (!phi || phi->getParent() != failBB ||
+					    phi->getBasicBlockIndex(okBB) < 0 ||
+					    phi->getBasicBlockIndex(br->getParent()) < 0)
+						return nullptr;
+					auto *vFromOk = dyn_cast<ConstantInt>(
+						phi->getIncomingValueForBlock(okBB));
+					auto *vFromFail = dyn_cast<ConstantInt>(
+						phi->getIncomingValueForBlock(br->getParent()));
+					if (vFromOk && vFromFail && vFromOk->isZero() &&
+					    !vFromFail->isZero())
+						return vFromFail;
+					return nullptr;
+				};
 				if (auto *mbr = dyn_cast<CondBrInst>(failBB->getTerminator())) {
 					Value *cond = mbr->getCondition();
 					bool invert = false;
@@ -501,25 +569,32 @@ private:
 							cond = ic->getOperand(0);
 							invert = (pred == ICmpInst::ICMP_EQ);
 						}
-					} else if (auto *tr = dyn_cast<TruncInst>(cond)) {
-						cond = tr->getOperand(0);
 					}
-					if (auto *phi = dyn_cast<PHINode>(cond);
-					    phi && phi->getParent() == failBB &&
-					    phi->getNumIncomingValues() == 2) {
-						auto *vFromOk = dyn_cast<ConstantInt>(
-							phi->getIncomingValueForBlock(okBB));
-						auto *vFromFail = dyn_cast<ConstantInt>(
-							phi->getIncomingValueForBlock(
-								br->getParent()));
-						if (vFromOk && vFromFail && vFromOk->isZero() &&
-						    !vFromFail->isZero())
-							return invert ? mbr->getSuccessor(1)
-								      : mbr->getSuccessor(0);
+					if (matchTagPhi(cond))
+						return {invert ? mbr->getSuccessor(1)
+							       : mbr->getSuccessor(0),
+							failBB};
+				} else if (auto *sw = dyn_cast<SwitchInst>(failBB->getTerminator())) {
+					if (auto *vFromFail = matchTagPhi(sw->getCondition())) {
+						auto *want = ConstantInt::get(
+							cast<IntegerType>(sw->getCondition()->getType()),
+							vFromFail->getZExtValue());
+						return {sw->findCaseValue(want)->getCaseSuccessor(),
+							failBB};
 					}
 				}
 			}
-			return failBB;
+			return {failBB, br->getParent()};
+		};
+
+		/* True if `v` equals extractvalue(cx, 0) (which equals cmp on spurious failure). */
+		auto isCasOldVal = [&](Value *v, AtomicCmpXchgInst *cx) -> bool {
+			v = unwrapAgg(v);
+			if (auto *ev = dyn_cast<ExtractValueInst>(v);
+			    ev && ev->getAggregateOperand() == cx && ev->getNumIndices() == 1 &&
+			    ev->getIndices()[0] == 0)
+				return true;
+			return false;
 		};
 
 		/* True if `v` transitively depends on `target` via instructions inside `L`. */
@@ -694,7 +769,7 @@ private:
 			if (!L)
 				continue;
 			BasicBlock *header = L->getHeader();
-			BasicBlock *failBB = findFailBlock(cx);
+			auto [failBB, failPred] = findFailBlock(cx);
 			if (!failBB || !L->contains(failBB))
 				continue;
 
@@ -705,7 +780,7 @@ private:
 			SmallVector<BasicBlock *, 4> latches;
 			bool ok = true;
 			if (failBB == header) {
-				latches.push_back(cx->getParent());
+				latches.push_back(failPred);
 			} else {
 				seen.insert(failBB);
 				work.push_back(failBB);
@@ -725,7 +800,44 @@ private:
 					ok = false; /* return/unreachable -> exits loop */
 					break;
 				}
-				for (auto *succ : successors(bb)) {
+				/* On spurious failure, extractvalue(cx, 0) == cx->getCompareOperand().
+				 * If the branch/switch tests that value against a constant (e.g.
+				 * `Err(DONE) => return`), follow only the statically taken successor. */
+				SmallVector<BasicBlock *, 4> nextSuccs;
+				if (auto *cmpCI = dyn_cast<ConstantInt>(cx->getCompareOperand())) {
+					if (auto *cbr = dyn_cast<CondBrInst>(term)) {
+						if (auto *ic = dyn_cast<ICmpInst>(cbr->getCondition())) {
+							Value *lhs = ic->getOperand(0);
+							Value *rhs = ic->getOperand(1);
+							auto pred = ic->getPredicate();
+							ConstantInt *k = nullptr;
+							if (isCasOldVal(lhs, cx)) {
+								k = dyn_cast<ConstantInt>(rhs);
+							} else if (isCasOldVal(rhs, cx)) {
+								k = dyn_cast<ConstantInt>(lhs);
+								pred = ic->getSwappedPredicate();
+							}
+							if (k && k->getBitWidth() == cmpCI->getBitWidth()) {
+								bool taken = ICmpInst::compare(
+									cmpCI->getValue(), k->getValue(),
+									pred);
+								nextSuccs.push_back(cbr->getSuccessor(
+									taken ? 0 : 1));
+							}
+						}
+					} else if (auto *sw = dyn_cast<SwitchInst>(term)) {
+						if (isCasOldVal(sw->getCondition(), cx) &&
+						    sw->getCondition()->getType() ==
+							    cmpCI->getType()) {
+							nextSuccs.push_back(
+								sw->findCaseValue(cmpCI)
+									->getCaseSuccessor());
+						}
+					}
+				}
+				if (nextSuccs.empty())
+					nextSuccs.assign(succ_begin(bb), succ_end(bb));
+				for (auto *succ : nextSuccs) {
 					if (succ == header) {
 						latches.push_back(bb);
 					} else if (!L->contains(succ)) {
@@ -746,6 +858,10 @@ private:
 			for (auto &phi : header->phis()) {
 				bool phiOk = true;
 				for (auto *latch : latches) {
+					if (phi.getBasicBlockIndex(latch) < 0) {
+						phiOk = false;
+						break;
+					}
 					Value *inc = phi.getIncomingValueForBlock(latch);
 					if (inc == &phi || isPreservedOnFailPath(inc, &phi, cx, L, seen))
 						continue;
@@ -1009,8 +1125,12 @@ private:
 			       n == "__VERIFIER_lockZNE_spin_end" ||
 			       n == "__VERIFIER_kill_thread" || n == "__VERIFIER_mutex_lock" ||
 			       n == "__VERIFIER_mutex_trylock" || n == "__VERIFIER_mutex_unlock" ||
+			       n == "__VERIFIER_mutex_lock_u8" ||
+			       n == "__VERIFIER_mutex_trylock_u8" ||
+			       n == "__VERIFIER_mutex_unlock_u8" ||
 			       n == "__dpor_internal" || n == "__dpor_user_enter" ||
-			       n == "__dpor_user_leave";
+			       n == "__dpor_user_leave" || n == "__dpor_noop_thread" ||
+			       n == "__dpor_start_tracking";
 		};
 
 		auto *loopBeginFn = M_.getFunction("__VERIFIER_loop_begin");
@@ -1881,6 +2001,292 @@ void markRustRegions(Module &M)
 	}
 }
 
+/* Strip LLVM duplicate suffix ` (.NNN)` and legacy Rust hash `::h0123456789abcdef`. */
+auto stripSymbolSuffix(StringRef dem) -> StringRef
+{
+	if (dem.ends_with(")")) {
+		size_t lp = dem.rfind(" (.");
+		if (lp != StringRef::npos) {
+			StringRef digits = dem.slice(lp + 3, dem.size() - 1);
+			bool allDig = !digits.empty();
+			for (char c : digits)
+				allDig &= std::isdigit(static_cast<unsigned char>(c)) != 0;
+			if (allDig)
+				dem = dem.substr(0, lp);
+		}
+	}
+	if (dem.size() > 19) {
+		size_t pos = dem.size() - 19;
+		if (dem.substr(pos, 3) == "::h") {
+			bool allHex = true;
+			for (char c : dem.substr(pos + 3))
+				allHex &= std::isxdigit(static_cast<unsigned char>(c)) != 0;
+			if (allHex)
+				return dem.substr(0, pos);
+		}
+	}
+	return dem;
+}
+
+void replaceWithTrivialReturn(Function &F, Constant *retVal = nullptr)
+{
+	F.deleteBody();
+	F.setPersonalityFn(nullptr);
+	F.removeFnAttr(Attribute::NoReturn);
+	F.removeFnAttr(Attribute::AlwaysInline);
+	for (auto *u : F.users())
+		if (auto *cb = dyn_cast<CallBase>(u))
+			cb->removeFnAttr(Attribute::NoReturn);
+	auto *bb = BasicBlock::Create(F.getContext(), "entry", &F);
+	IRBuilder<> B(bb);
+	if (F.getReturnType()->isVoidTy())
+		B.CreateRetVoid();
+	else
+		B.CreateRet(retVal ? retVal : Constant::getNullValue(F.getReturnType()));
+}
+
+/* No-op Rust's Unix SIGALTSTACK thread-exit bookkeeping (global LOCK + SPIN_LOCK on every
+ * thread start/exit); DetHV already places PROT_NONE guard pages on every fiber stack. */
+void noopStackOverflow(Module &M)
+{
+	for (auto &F : M) {
+		if (F.isDeclaration() || F.hasStructRetAttr())
+			continue;
+		auto dem = llvm::demangle(F.getName().str());
+		auto base = stripSymbolSuffix(dem);
+		if (base == "std::sys::pal::unix::stack_overflow::handler_signal::make_handler" ||
+		    base == "std::sys::pal::unix::stack_overflow::imp::make_handler" ||
+		    base == "std::sys::pal::unix::stack_overflow::thread_info::set_current_info" ||
+		    base == "std::sys::pal::unix::stack_overflow::thread_info::delete_current_info" ||
+		    base == "<std::sys::pal::unix::stack_overflow::Handler as core::ops::drop::Drop>::drop" ||
+		    base == "core::ptr::drop_glue::<std::sys::pal::unix::stack_overflow::Handler>")
+			replaceWithTrivialReturn(F);
+	}
+}
+
+/* Collapse spin-before-park loops in parking_lot_core::SpinWait and crossbeam_utils::Backoff
+ * so contended threads proceed directly to parking instead of spinning for 10-12 iterations. */
+void collapseSpinWaits(Module &M)
+{
+	auto &ctx = M.getContext();
+	for (auto &F : M) {
+		if (F.isDeclaration() || F.hasStructRetAttr())
+			continue;
+		auto dem = llvm::demangle(F.getName().str());
+		auto base = stripSymbolSuffix(dem);
+		if (base == "<parking_lot_core::spinwait::SpinWait>::spin" &&
+		    F.getReturnType()->isIntegerTy(1)) {
+			replaceWithTrivialReturn(F, ConstantInt::getFalse(ctx));
+			F.addFnAttr(Attribute::AlwaysInline);
+		} else if ((base == "<parking_lot_core::spinwait::SpinWait>::spin_no_yield" ||
+			    base == "<crossbeam_utils::backoff::Backoff>::spin" ||
+			    base == "<crossbeam_utils::backoff::Backoff>::snooze") &&
+			   F.getReturnType()->isVoidTy()) {
+			replaceWithTrivialReturn(F);
+			F.addFnAttr(Attribute::AlwaysInline);
+		} else if (base == "<crossbeam_utils::backoff::Backoff>::is_completed" &&
+			   F.getReturnType()->isIntegerTy(1)) {
+			replaceWithTrivialReturn(F, ConstantInt::getTrue(ctx));
+			F.addFnAttr(Attribute::AlwaysInline);
+		}
+	}
+}
+
+/* Lower parking_lot::RawMutex (1-byte AtomicU8) to GenMC mutex ops when parking_lot::Condvar
+ * requeue (mark_parked / mark_parked_if_locked) is not reachable in the module. */
+void lowerParkingLotMutexes(Module &M)
+{
+	for (auto &F : M) {
+		if (F.isDeclaration() || F.use_empty())
+			continue;
+		auto dem = llvm::demangle(F.getName().str());
+		auto base = stripSymbolSuffix(dem);
+		if (base == "<parking_lot::raw_mutex::RawMutex>::mark_parked" ||
+		    base == "<parking_lot::raw_mutex::RawMutex>::mark_parked_if_locked")
+			return; /* Condvar requeue touches RawMutex state directly; keep unlowered */
+	}
+
+	auto &ctx = M.getContext();
+	auto *i32 = Type::getInt32Ty(ctx);
+	auto *i8 = Type::getInt8Ty(ctx);
+	auto *ptr = PointerType::getUnqual(ctx);
+	auto noCap = Attribute::getWithCaptureInfo(ctx, CaptureInfo::none());
+	auto getFn = [&](StringRef name) {
+		auto fc = M.getOrInsertFunction(name, FunctionType::get(i32, {ptr}, false));
+		if (auto *fn = dyn_cast<Function>(fc.getCallee()))
+			fn->addParamAttr(0, noCap);
+		return fc;
+	};
+	auto lockFn = getFn("__VERIFIER_mutex_lock_u8");
+	auto trylockFn = getFn("__VERIFIER_mutex_trylock_u8");
+	auto unlockFn = getFn("__VERIFIER_mutex_unlock_u8");
+
+	unsigned lowered = 0;
+	for (auto &F : M) {
+		if (F.isDeclaration() || F.arg_size() != 1 || !F.getArg(0)->getType()->isPointerTy())
+			continue;
+		auto dem = llvm::demangle(F.getName().str());
+		auto base = stripSymbolSuffix(dem);
+		bool isLock = (base == "<parking_lot::raw_mutex::RawMutex as lock_api::mutex::RawMutex>::lock") &&
+			      F.getReturnType()->isVoidTy();
+		bool isTryLock = (base == "<parking_lot::raw_mutex::RawMutex as lock_api::mutex::RawMutex>::try_lock") &&
+				 F.getReturnType()->isIntegerTy(1);
+		bool isUnlock = (base == "<parking_lot::raw_mutex::RawMutex as lock_api::mutex::RawMutex>::unlock" ||
+				 base == "<parking_lot::raw_mutex::RawMutex as lock_api::mutex::RawMutexFair>::unlock_fair") &&
+				F.getReturnType()->isVoidTy();
+		bool isLocked = (base == "<parking_lot::raw_mutex::RawMutex as lock_api::mutex::RawMutex>::is_locked") &&
+				F.getReturnType()->isIntegerTy(1);
+		bool isBump = (base == "<parking_lot::raw_mutex::RawMutex as lock_api::mutex::RawMutexFair>::bump") &&
+			      F.getReturnType()->isVoidTy();
+		if (!isLock && !isTryLock && !isUnlock && !isLocked && !isBump)
+			continue;
+
+		F.deleteBody();
+		F.setPersonalityFn(nullptr);
+		F.removeFnAttr(Attribute::NoReturn);
+		auto *bb = BasicBlock::Create(ctx, "entry", &F);
+		IRBuilder<> B(bb);
+		Value *self = F.getArg(0);
+		if (isLock) {
+			B.CreateCall(lockFn, {self});
+			B.CreateRetVoid();
+		} else if (isTryLock) {
+			auto *r = B.CreateCall(trylockFn, {self});
+			B.CreateRet(B.CreateICmpEQ(r, ConstantInt::get(i32, 0)));
+		} else if (isUnlock) {
+			B.CreateCall(unlockFn, {self});
+			B.CreateRetVoid();
+		} else if (isLocked) {
+			auto *li = B.CreateLoad(i8, self);
+			li->setAtomic(AtomicOrdering::Acquire);
+			li->setAlignment(Align(1));
+			B.CreateRet(B.CreateICmpNE(li, ConstantInt::get(i8, 0)));
+		} else { /* bump */
+			B.CreateCall(unlockFn, {self});
+			B.CreateCall(lockFn, {self});
+			B.CreateRetVoid();
+		}
+		++lowered;
+	}
+	if (lowered)
+		errs() << "DporPass: lowered " << lowered << " parking_lot::RawMutex method(s)\n";
+}
+
+/* Defer snapshot & tracking until entering the function named by -dpor-track-from. */
+void applyTrackFrom(Module &M)
+{
+	if (trackFrom.empty())
+		return;
+	auto &ctx = M.getContext();
+	auto *i32 = Type::getInt32Ty(ctx);
+	new GlobalVariable(M, i32, true, GlobalValue::ExternalLinkage, ConstantInt::get(i32, 1),
+			   "__dpor_deferred_start");
+	auto startFn = M.getOrInsertFunction("__dpor_start_tracking",
+					     FunctionType::get(Type::getVoidTy(ctx), false));
+
+	SmallVector<Function *, 4> exact, substr;
+	for (auto &F : M) {
+		if (F.isDeclaration() || F.getName().starts_with("__dpor_") || F.getName() == "main")
+			continue;
+		auto dem = llvm::demangle(F.getName().str());
+		auto base = stripSymbolSuffix(dem);
+		if (base == trackFrom || dem == trackFrom || F.getName() == trackFrom ||
+		    base.ends_with("::" + trackFrom))
+			exact.push_back(&F);
+		else if (base.contains(trackFrom) || F.getName().contains(trackFrom))
+			substr.push_back(&F);
+	}
+	auto &targets = !exact.empty() ? exact : substr;
+	if (targets.empty())
+		report_fatal_error(Twine("DporPass: -dpor-track-from=") + trackFrom +
+				   " did not match any function in the module");
+	for (auto *F : targets) {
+		IRBuilder<> B(&*F->getEntryBlock().getFirstInsertionPt());
+		B.CreateCall(startFn);
+		errs() << "DporPass: --track-from armed on "
+		       << stripSymbolSuffix(llvm::demangle(F->getName().str())) << "\n";
+	}
+}
+
+/* Replace matching function definitions with a trivial return before GlobalDCE. */
+void applyNoopFuns(Module &M)
+{
+	if (noopFuns.empty())
+		return;
+	unsigned count = 0;
+	for (auto &F : M) {
+		if (F.isDeclaration() || F.getName().starts_with("__dpor_") || F.getName() == "main")
+			continue;
+		auto dem = llvm::demangle(F.getName().str());
+		auto base = stripSymbolSuffix(dem);
+		bool match = false;
+		for (const auto &pat : noopFuns) {
+			if (dem == pat || base == pat || F.getName() == pat) {
+				match = true;
+				break;
+			}
+		}
+		if (!match)
+			continue;
+		if (F.hasStructRetAttr()) {
+			errs() << "DporPass: warning: skipping --noop-funs on sret function "
+			       << base << "\n";
+			continue;
+		}
+		replaceWithTrivialReturn(F);
+		++count;
+	}
+	errs() << "DporPass: replaced " << count << " function(s) with no-op bodies\n";
+}
+
+/* Wrap functions matching --noop-threads=<substr> with __dpor_noop_thread(+1/-1) so any
+ * pthread_create invoked while they are on the call stack returns a dummy sentinel TID. */
+void markNoopThreads(Module &M)
+{
+	if (noopThreads.empty())
+		return;
+	auto &ctx = M.getContext();
+	auto *i32 = Type::getInt32Ty(ctx);
+	auto *voidTy = Type::getVoidTy(ctx);
+	auto hook = M.getOrInsertFunction("__dpor_noop_thread",
+					  FunctionType::get(voidTy, {i32}, false));
+	unsigned count = 0;
+	for (auto &F : M) {
+		if (F.isDeclaration() || F.getName().starts_with("__dpor_") || F.getName() == "main" ||
+		    F.hasFnAttribute(Attribute::Naked))
+			continue;
+		auto dem = llvm::demangle(F.getName().str());
+		bool match = false;
+		for (const auto &sub : noopThreads) {
+			if (dem.find(sub) != std::string::npos ||
+			    F.getName().contains(sub)) {
+				match = true;
+				break;
+			}
+		}
+		if (!match)
+			continue;
+		SmallVector<ReturnInst *, 4> rets;
+		bool musttail = false;
+		for (auto &I : instructions(F)) {
+			if (auto *r = dyn_cast<ReturnInst>(&I))
+				rets.push_back(r);
+			if (auto *c = dyn_cast<CallInst>(&I))
+				musttail |= c->isMustTailCall();
+		}
+		if (musttail)
+			continue;
+		IRBuilder<> B(&*F.getEntryBlock().getFirstInsertionPt());
+		B.CreateCall(hook, {B.getInt32(1)});
+		for (auto *r : rets) {
+			IRBuilder<> RB(r);
+			RB.CreateCall(hook, {RB.getInt32(-1)});
+		}
+		++count;
+	}
+	errs() << "DporPass: marked " << count << " function(s) for --noop-threads suppression\n";
+}
+
 } // namespace
 
 auto DporPass::run(Module &M, ModuleAnalysisManager &AM) -> PreservedAnalyses
@@ -1921,18 +2327,29 @@ auto DporPass::run(Module &M, ModuleAnalysisManager &AM) -> PreservedAnalyses
 				}
 			}
 			entry = buildRustEntry(M, tests);
-			dropSchedulingHints(M);
-			redirectRustLibcCalls(M);
-			lowerRustMutexes(M);
-			replaceRustMutexSlowPath(M);
-			inlineRustAtomicHelpers(M, AM);
+			noopStackOverflow(M);
+			applyNoopFuns(M);
+		} else {
+			applyNoopFuns(M);
 		}
 		if (!prepareForNativeLink(M, entry))
 			report_fatal_error("DporPass: the module does not define main()");
 		if (rustMode) {
 			GlobalDCEPass().run(M, AM);
+			dropSchedulingHints(M);
+			collapseSpinWaits(M);
+			redirectRustLibcCalls(M);
+			lowerRustMutexes(M);
+			lowerParkingLotMutexes(M);
+			replaceRustMutexSlowPath(M);
+			inlineRustAtomicHelpers(M, AM);
+			GlobalDCEPass().run(M, AM);
+			applyTrackFrom(M);
+			markNoopThreads(M);
 			if (skipStdInternals)
 				markRustRegions(M);
+		} else {
+			applyTrackFrom(M);
 		}
 	}
 	if (!instrument)

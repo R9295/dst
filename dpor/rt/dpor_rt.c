@@ -29,18 +29,22 @@
 #include <sys/syscall.h>
 #include <asm/prctl.h>
 
-#define DPOR_STACK_SIZE (1024UL * 1024)	      /* per thread (thread 0 uses the process stack) */
-#define DPOR_ARENA_SIZE (4UL * 1024 * 1024)   /* per thread: malloc + address-taken locals */
-#define DPOR_MAIN_STACK (8UL * 1024 * 1024)   /* explored part of thread 0's stack */
-#define DPOR_TCB_SIZE 4096UL		      /* bytes of libc's thread descriptor we clone */
+#define DPOR_STACK_SIZE (2UL * 1024 * 1024)  /* per thread (thread 0 uses the process stack) */
+#define DPOR_ARENA_SIZE (32UL * 1024 * 1024) /* per thread: 32 MiB * 64 = 2 GiB (fits 32-bit SAddr) */
+#define DPOR_MAIN_STACK (8UL * 1024 * 1024)  /* explored part of thread 0's stack */
+#define DPOR_TCB_SIZE 4096UL		     /* bytes of libc's thread descriptor we clone */
 #define DPOR_MAX_ATEXIT 16
+#define DPOR_NOOP_TID 0x7FFF0000UL	     /* sentinel TID returned by --noop-threads */
 
 extern const int __dpor_no_na_mode __attribute__((weak));
 extern const int __dpor_no_uninit_mode __attribute__((weak));
+extern const int __dpor_deferred_start __attribute__((weak));
 extern const struct dpor_loc __dpor_locs[] __attribute__((weak));
 extern const uint32_t __dpor_num_locs __attribute__((weak));
 extern void __call_tls_dtors(void) __attribute__((weak));
 extern void __nptl_deallocate_tsd(void) __attribute__((weak));
+
+static inline int no_na_mode(void) { return &__dpor_no_na_mode && __dpor_no_na_mode; }
 
 enum { FIBER_UNUSED = 0, FIBER_CREATED, FIBER_STARTED };
 
@@ -59,17 +63,26 @@ static int dpor_on;
 
 static char *stacks;
 static char *arena;
+static uintptr_t pretrack_arena_end;
 static char *tls_area;
 static uint64_t tls_slot_size, tls_tcb_off, tls_image_size;
 static char main_tcb_snapshot[DPOR_TCB_SIZE];
 static uint64_t main_tcb_addr;
+static size_t main_tcb_len = DPOR_TCB_SIZE;
 static uint64_t arena_used[DPOR_MAX_THREADS];
 
 __attribute__((constructor(101)))
 static void dpor_capture_pristine_tcb(void)
 {
-	if (syscall(SYS_arch_prctl, ARCH_GET_FS, &main_tcb_addr) == 0 && main_tcb_addr != 0)
-		memcpy(main_tcb_snapshot, (const char *)main_tcb_addr, DPOR_TCB_SIZE);
+	if (syscall(SYS_arch_prctl, ARCH_GET_FS, &main_tcb_addr) == 0 && main_tcb_addr != 0) {
+		uintptr_t brk_cur = (uintptr_t)sbrk(0);
+		uintptr_t page_end = (brk_cur + 4095UL) & ~4095UL;
+		size_t len = DPOR_TCB_SIZE;
+		if (main_tcb_addr < page_end && page_end - main_tcb_addr < len)
+			len = page_end - main_tcb_addr;
+		main_tcb_len = len;
+		memcpy(main_tcb_snapshot, (const char *)main_tcb_addr, len);
+	}
 }
 static uintptr_t region_lo[DPOR_MAX_REGIONS], region_len[DPOR_MAX_REGIONS];
 static int num_regions;
@@ -125,10 +138,12 @@ static void __attribute__((noreturn)) die(const char *msg)
 
 /* Rust: >0 while the thread is inside the standard library's own machinery */
 static int internal_depth[DPOR_MAX_THREADS];
+static int noop_thread_depth[DPOR_MAX_THREADS];
 static uint32_t pending_loc[DPOR_MAX_THREADS];
 
 void __dpor_set_loc(uint32_t loc) { pending_loc[cur] = loc; }
 void __dpor_internal(int delta) { internal_depth[cur] += delta; }
+void __dpor_noop_thread(int delta) { noop_thread_depth[cur] += delta; }
 int __dpor_user_enter(void)
 {
 	int old = internal_depth[cur];
@@ -179,6 +194,8 @@ static uint64_t dpor_event(uint64_t desc, uint64_t a, uint64_t b, uint64_t c)
 
 static void __attribute__((noreturn)) thread_finish(uint64_t retval)
 {
+	if (!dpor_on)
+		die("program finished without reaching --track-from function");
 	dpor_event(DPOR_DESC(DPOR_OP_THREAD_FINISH, 0, 0, 0, 0), retval, 0, 0);
 	die("a finished thread was scheduled again");
 }
@@ -285,7 +302,7 @@ void __dpor_store(void *p, uint64_t val, uint32_t desc, uint32_t loc)
 
 void __dpor_na_load(const void *p, uint64_t len, uint32_t loc)
 {
-	if (len == 0 || !explored((uintptr_t)p))
+	if (len == 0 || no_na_mode() || !explored((uintptr_t)p))
 		return;
 	dpor_event(
 		DPOR_DESC_WITH_LOC(DPOR_DESC(DPOR_OP_NA_LOAD, 0, DPOR_ORD_PLAIN, 0, 0), loc),
@@ -294,7 +311,7 @@ void __dpor_na_load(const void *p, uint64_t len, uint32_t loc)
 
 void __dpor_na_store(void *p, uint64_t len, uint32_t loc)
 {
-	if (len == 0 || !explored((uintptr_t)p))
+	if (len == 0 || no_na_mode() || !explored((uintptr_t)p))
 		return;
 	dpor_event(
 		DPOR_DESC_WITH_LOC(DPOR_DESC(DPOR_OP_NA_STORE, 0, DPOR_ORD_PLAIN, 0, 0), loc),
@@ -313,34 +330,44 @@ void __dpor_na_store(void *p, uint64_t len, uint32_t loc)
  * lock. Not observed so far; the pass prints the sites it could not rewrite.
  */
 #define DPOR_MAX_LOCKS 1024
-static uintptr_t lock_words[DPOR_MAX_LOCKS];
+static struct {
+	uintptr_t addr;
+	unsigned size;
+} lock_words[DPOR_MAX_LOCKS];
 static unsigned lock_count;
 
-static int mutex_op(unsigned op, void *m);
+static int mutex_op_sized(unsigned op, void *m, unsigned size);
+static int mutex_op(unsigned op, void *m) { return mutex_op_sized(op, m, 4); }
 
-static int is_lock_word(const void *p)
+static unsigned lock_word_size(const void *p)
 {
 	for (unsigned i = 0; i < lock_count; i++)
-		if (lock_words[i] == (uintptr_t)p)
-			return 1;
+		if (lock_words[i].addr == (uintptr_t)p)
+			return lock_words[i].size;
 	return 0;
 }
 
-static void note_lock_word(const void *p)
+static int is_lock_word(const void *p) { return lock_word_size(p) != 0; }
+
+static void note_lock_word(const void *p, unsigned size)
 {
-	if (!is_lock_word(p) && lock_count < DPOR_MAX_LOCKS)
-		lock_words[lock_count++] = (uintptr_t)p;
+	if (!is_lock_word(p) && lock_count < DPOR_MAX_LOCKS) {
+		lock_words[lock_count].addr = (uintptr_t)p;
+		lock_words[lock_count].size = size;
+		lock_count++;
+	}
 }
 
 uint64_t __dpor_rmw(void *p, uint64_t val, uint32_t desc, uint32_t loc)
 {
 	unsigned size = desc & 0xff, op = (desc >> 16) & 0xff;
 
-	if (size == 4 && op == DPOR_RMW_XCHG && (uint32_t)val == 0 && dpor_on &&
-	    in_explored_region((uintptr_t)p) && is_lock_word(p) && *(const uint32_t *)p == 1) {
+	if ((size == 4 || size == 1) && op == DPOR_RMW_XCHG && (val & mask_of(size)) == 0 &&
+	    dpor_on && in_explored_region((uintptr_t)p) && lock_word_size(p) == size &&
+	    mem_get(p, size) == 1) {
 		if (loc)
 			pending_loc[cur] = loc;
-		mutex_op(DPOR_OP_MUTEX_UNLOCK, p);
+		mutex_op_sized(DPOR_OP_MUTEX_UNLOCK, p, size);
 		return 1; /* was locked, nobody to wake */
 	}
 	if (!explored((uintptr_t)p)) {
@@ -367,11 +394,11 @@ struct dpor_cas_ret __dpor_cas(void *p, uint64_t expected, uint64_t desired, uin
 
 	expected &= mask_of(size);
 	desired &= mask_of(size);
-	if (size == 4 && expected == 0 && desired == 1 && dpor_on &&
-	    in_explored_region((uintptr_t)p) && is_lock_word(p)) {
+	if ((size == 4 || size == 1) && expected == 0 && desired == 1 && dpor_on &&
+	    in_explored_region((uintptr_t)p) && lock_word_size(p) == size) {
 		if (loc)
 			pending_loc[cur] = loc;
-		ret.ok = mutex_op(DPOR_OP_MUTEX_TRYLOCK, p) == 0;
+		ret.ok = mutex_op_sized(DPOR_OP_MUTEX_TRYLOCK, p, size) == 0;
 		ret.old = ret.ok ? 0 : 1;
 		return ret;
 	}
@@ -429,7 +456,9 @@ static void *arena_alloc_raw(uint64_t size, uint64_t align)
 
 static void report_alloc(void *p, uint64_t size, uint64_t align, unsigned flags)
 {
-	if (!dpor_on)
+	/* In --skip-na mode the whole arena is a static explored region, so bump-allocations
+	 * execute with zero VMEXITs and skip GenMC's handleMalloc / handleFree overhead. */
+	if (!dpor_on || no_na_mode())
 		return;
 	if (size == 0)
 		size = 1;
@@ -510,7 +539,8 @@ static void tls_setup(void)
 		memcpy(tls_area + tls_tcb_off - tls_image_size,
 		       (const char *)(load_bias + tls_vaddr), filesz);
 	memcpy(tls_area + tls_tcb_off,
-	       main_tcb_addr ? main_tcb_snapshot : (const char *)fibers[0].fsbase, DPOR_TCB_SIZE);
+	       main_tcb_addr ? main_tcb_snapshot : (const char *)fibers[0].fsbase,
+	       main_tcb_addr ? main_tcb_len : DPOR_TCB_SIZE);
 }
 
 static uint64_t tls_new(uint64_t tid)
@@ -539,7 +569,7 @@ void *__VERIFIER_malloc(size_t size) { return heap_alloc(size, 16, 0); }
 void *__VERIFIER_malloc_aligned(size_t align, size_t size) { return heap_alloc(size, align, 0); }
 void __VERIFIER_free(void *p)
 {
-	if (!p || !dpor_on)
+	if (!p || !dpor_on || no_na_mode() || (uintptr_t)p < pretrack_arena_end)
 		return;
 	dpor_event(DPOR_DESC(DPOR_OP_FREE, 0, 0, 0, 0), (uint64_t)(uintptr_t)p, 0, 0);
 }
@@ -617,46 +647,45 @@ void __VERIFIER_lockZNE_spin_end(void)
 
 static void futex_wait(uint32_t *addr, uint32_t expected);
 
-static int mutex_op(unsigned op, void *m)
+static int mutex_op_sized(unsigned op, void *m, unsigned size)
 {
-	uint32_t *word = m;
-
 	/* Once DPOR is active, always route explored mutexes through GenMC regardless of
 	 * internal_depth: mixing GenMC lock/futex_wait with guest-RAM-only unlocks deadlocks. */
 	if (dpor_on && in_explored_region((uintptr_t)m)) {
-		int r = (int)dpor_event(DPOR_DESC(op, 4, DPOR_ORD_SEQ_CST, 0, 0),
+		int r = (int)dpor_event(DPOR_DESC(op, size, DPOR_ORD_SEQ_CST, 0, 0),
 					(uint64_t)(uintptr_t)m, 0, 0);
 
 		if (op == DPOR_OP_MUTEX_LOCK || (op == DPOR_OP_MUTEX_TRYLOCK && r == 0))
-			note_lock_word(m);
+			note_lock_word(m, size);
 		return r;
 	}
 
-	/* Not explored (before the snapshot, or inside the standard library's own
-	 * machinery): the lock word in memory is the truth. A lock found taken is held by
-	 * a thread that was switched out inside its critical section; wait for it. */
+	/* Not explored (before the snapshot, or outside explored memory): guest RAM is truth. */
 	switch (op) {
 	case DPOR_OP_MUTEX_INIT:
-		*word = 0;
+		mem_put(m, size, 0);
 		return 0;
 	case DPOR_OP_MUTEX_DESTROY:
-		*word = 0xffffffffU;
+		mem_put(m, size, mask_of(size));
 		return 0;
 	case DPOR_OP_MUTEX_LOCK:
-		while (*word != 0) {
+		while (mem_get(m, size) != 0) {
 			if (!dpor_on)
 				die("deadlock on a mutex before the explored region");
-			futex_wait(word, *word);
+			if (size == 4)
+				futex_wait((uint32_t *)m, *(uint32_t *)m);
+			else
+				die("contended non-32-bit mutex outside explored memory");
 		}
-		*word = 1;
+		mem_put(m, size, 1);
 		return 0;
 	case DPOR_OP_MUTEX_TRYLOCK:
-		if (*word != 0)
+		if (mem_get(m, size) != 0)
 			return 1;
-		*word = 1;
+		mem_put(m, size, 1);
 		return 0;
 	default:
-		*word = 0;
+		mem_put(m, size, 0);
 		return 0;
 	}
 }
@@ -671,6 +700,10 @@ int __VERIFIER_mutex_destroy(void *m) { mutex_op(DPOR_OP_MUTEX_DESTROY, m); retu
 int __VERIFIER_mutex_lock(void *m) { mutex_op(DPOR_OP_MUTEX_LOCK, m); return 0; }
 int __VERIFIER_mutex_trylock(void *m) { return mutex_op(DPOR_OP_MUTEX_TRYLOCK, m); }
 int __VERIFIER_mutex_unlock(void *m) { mutex_op(DPOR_OP_MUTEX_UNLOCK, m); return 0; }
+
+int __VERIFIER_mutex_lock_u8(void *m) { mutex_op_sized(DPOR_OP_MUTEX_LOCK, m, 1); return 0; }
+int __VERIFIER_mutex_trylock_u8(void *m) { return mutex_op_sized(DPOR_OP_MUTEX_TRYLOCK, m, 1); }
+int __VERIFIER_mutex_unlock_u8(void *m) { mutex_op_sized(DPOR_OP_MUTEX_UNLOCK, m, 1); return 0; }
 
 void __VERIFIER_assert_fail(const char *expr, const char *file, int line)
 {
@@ -698,10 +731,78 @@ int __VERIFIER_atexit(void (*fn)(void))
 
 /* ------------------------------------------------------------------------------------ */
 
-static void dpor_init(void)
+static void dpor_activate(void)
 {
 	struct dpor_init init;
+	const int skip_na = no_na_mode();
+	uint64_t pretrack_end = (arena_used[0] + 4095UL) & ~4095UL;
 
+	if (dpor_on)
+		return;
+	if (cur != 0)
+		die("--track-from must be reached on thread 0 before spawning explored threads");
+	if (pretrack_end > DPOR_ARENA_SIZE)
+		pretrack_end = DPOR_ARENA_SIZE;
+	arena_used[0] = pretrack_end;
+	pretrack_arena_end = (uintptr_t)arena + pretrack_end;
+
+	memset(&init, 0, sizeof(init));
+	init.version = DPOR_ABI_VERSION;
+	init.max_threads = DPOR_MAX_THREADS;
+	init.slots = (uint64_t)(uintptr_t)slots;
+	if (skip_na) {
+		init.flags |= DPOR_INIT_FLAG_NO_NA;
+		init.arena_start = 0;
+		init.arena_size = 0;
+	} else {
+		init.arena_start = (uint64_t)pretrack_arena_end;
+		init.arena_size = DPOR_MAX_THREADS * DPOR_ARENA_SIZE - pretrack_end;
+	}
+	if (&__dpor_no_uninit_mode && __dpor_no_uninit_mode)
+		init.flags |= DPOR_INIT_FLAG_NO_UNINIT;
+	if (&__dpor_num_locs && &__dpor_locs && __dpor_num_locs > 0) {
+		init.locs = (uint64_t)(uintptr_t)__dpor_locs;
+		init.num_locs = __dpor_num_locs;
+	}
+	/* Static explored regions sent to GenMC: in --skip-na mode the whole arena is static
+	 * (zero-VMEXIT bump allocator); otherwise only the pre-track setup prefix of thread 0's
+	 * arena is static while post-snapshot allocations are tracked via DPOR_OP_ALLOC/FREE. */
+	{
+		uint32_t nr = 0;
+		for (int i = 0; i < num_regions && nr < DPOR_MAX_REGIONS; i++) {
+			if (region_len[i] == 0)
+				continue;
+			if (i == 1) {
+				if (skip_na) {
+					init.regions[nr].start = region_lo[1];
+					init.regions[nr].size = region_len[1];
+					nr++;
+				} else if (pretrack_end > 0) {
+					init.regions[nr].start = region_lo[1];
+					init.regions[nr].size = pretrack_end;
+					nr++;
+				}
+				continue;
+			}
+			init.regions[nr].start = region_lo[i];
+			init.regions[nr].size = region_len[i];
+			nr++;
+		}
+		init.num_regions = nr;
+	}
+	if (hc4(DPOR_HC_INIT, (uint64_t)(uintptr_t)&init, sizeof(init), 0, 0) != 0)
+		die("the hypervisor did not accept DPOR_HC_INIT (run this binary with dethv-dpor)");
+
+	/* Every execution starts here: the host snapshots now and restores before each run */
+	if (dethv_snapshot() != 1)
+		die("no snapshot was taken at the start of the explored region");
+	dpor_on = 1;
+}
+
+void __dpor_start_tracking(void) { dpor_activate(); }
+
+static void dpor_init(void)
+{
 	if (!dethv_is_present())
 		die("this binary is instrumented for DPOR and only runs under dethv-dpor");
 
@@ -721,21 +822,6 @@ static void dpor_init(void)
 	region_len[0] = (uintptr_t)(_end - __data_start);
 	region_lo[1] = (uintptr_t)arena;
 	region_len[1] = DPOR_MAX_THREADS * DPOR_ARENA_SIZE;
-
-	memset(&init, 0, sizeof(init));
-	init.version = DPOR_ABI_VERSION;
-	init.max_threads = DPOR_MAX_THREADS;
-	init.slots = (uint64_t)(uintptr_t)slots;
-	init.arena_start = (uint64_t)(uintptr_t)arena;
-	init.arena_size = DPOR_MAX_THREADS * DPOR_ARENA_SIZE;
-	if (&__dpor_no_na_mode && __dpor_no_na_mode)
-		init.flags |= DPOR_INIT_FLAG_NO_NA;
-	if (&__dpor_no_uninit_mode && __dpor_no_uninit_mode)
-		init.flags |= DPOR_INIT_FLAG_NO_UNINIT;
-	if (&__dpor_num_locs && &__dpor_locs && __dpor_num_locs > 0) {
-		init.locs = (uint64_t)(uintptr_t)__dpor_locs;
-		init.num_locs = __dpor_num_locs;
-	}
 	/* Stacks too: Rust keeps atomics and locks in locals (shared through thread::scope) */
 	region_lo[2] = (uintptr_t)stacks;
 	region_len[2] = DPOR_MAX_THREADS * DPOR_STACK_SIZE;
@@ -756,28 +842,12 @@ static void dpor_init(void)
 	region_lo[5] = (uintptr_t)fibers[0].fsbase - tls_image_size;
 	region_len[5] = tls_image_size;
 	num_regions = 6;
-	/* Static explored regions sent to GenMC (arena is tracked dynamically via DPOR_OP_ALLOC) */
-	{
-		uint32_t nr = 0;
-		for (int i = 0; i < num_regions; i++) {
-			if (i == 1 || region_len[i] == 0)
-				continue;
-			init.regions[nr].start = region_lo[i];
-			init.regions[nr].size = region_len[i];
-			nr++;
-		}
-		init.num_regions = nr;
-	}
-	if (hc4(DPOR_HC_INIT, (uint64_t)(uintptr_t)&init, sizeof(init), 0, 0) != 0)
-		die("the hypervisor did not accept DPOR_HC_INIT (run this binary with dethv-dpor)");
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	fibers[0].state = FIBER_STARTED;
 
-	/* Every execution starts here: the host snapshots now and restores before each run */
-	if (dethv_snapshot() != 1)
-		die("no snapshot was taken at the start of the explored region");
-	dpor_on = 1;
+	if (!(&__dpor_deferred_start && __dpor_deferred_start))
+		dpor_activate();
 }
 
 int main(int argc, char **argv, char **envp)
@@ -799,8 +869,13 @@ int main(int argc, char **argv, char **envp)
 int __dpor_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *),
 			  void *arg)
 {
-	pthread_t tid = (pthread_t)__VERIFIER_thread_create(attr, start, arg);
+	pthread_t tid;
 
+	if (noop_thread_depth[cur] > 0) {
+		tid = (pthread_t)DPOR_NOOP_TID;
+	} else {
+		tid = (pthread_t)__VERIFIER_thread_create(attr, start, arg);
+	}
 	__dpor_na_store(thread, sizeof(*thread), 0);
 	*thread = tid;
 	return 0;
@@ -808,7 +883,7 @@ int __dpor_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(
 
 int __dpor_pthread_join(pthread_t thread, void **retval)
 {
-	void *r = __VERIFIER_thread_join((long)thread);
+	void *r = (uintptr_t)thread == DPOR_NOOP_TID ? NULL : __VERIFIER_thread_join((long)thread);
 
 	if (retval) {
 		__dpor_na_store(retval, sizeof(*retval), 0);
@@ -888,7 +963,8 @@ void __dpor_free(void *p)
 		free(p);
 		return;
 	}
-	if (dpor_on && !internal_depth[cur])
+	if (dpor_on && !internal_depth[cur] && !no_na_mode() &&
+	    (uintptr_t)p >= pretrack_arena_end)
 		dpor_event(DPOR_DESC(DPOR_OP_FREE, 0, 0, 0, 0), (uint64_t)(uintptr_t)p, 0, 0);
 }
 
@@ -919,7 +995,7 @@ void *__dpor_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
 {
 	void *p = mmap(addr, len, prot, flags, fd, off);
 
-	if (p != MAP_FAILED && dpor_on && (flags & MAP_ANONYMOUS) && (prot & PROT_WRITE) &&
+	if (p != MAP_FAILED && arena && (flags & MAP_ANONYMOUS) && (prot & PROT_WRITE) &&
 	    len > 0) {
 		size_t aligned = (len + 4095UL) & ~4095UL;
 		if (num_regions < DPOR_MAX_REGIONS) {
@@ -927,7 +1003,11 @@ void *__dpor_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off
 			region_len[num_regions] = aligned;
 			num_regions++;
 		}
-		report_alloc(p, aligned, 4096, DPOR_ALLOC_HEAP | DPOR_ALLOC_ZERO);
+		if (dpor_on) {
+			dpor_event(DPOR_DESC(DPOR_OP_ALLOC, 0, 0,
+					     DPOR_ALLOC_HEAP | DPOR_ALLOC_ZERO, 0),
+				   (uint64_t)(uintptr_t)p, aligned, 4096);
+		}
 	}
 	return p;
 }

@@ -49,6 +49,7 @@ struct Options {
 	bool printGraphs = false;
 	bool printBlocked = false;
 	bool printErrorTrace = false;
+	bool revisitXray = false;
 	bool showOutput = false;
 	bool outcomes = false;
 	bool lockOpt = true;
@@ -98,6 +99,11 @@ public:
 	[[nodiscard]] auto getGraph() const -> const ExecutionGraph &
 	{
 		return getExec().getGraph();
+	}
+
+	[[nodiscard]] auto workqueueSize() const -> size_t
+	{
+		return getExec().getWorkqueue().size();
 	}
 
 	/* True iff `curr` is co-after (or equal to) `prev` at `addr` in the current graph. */
@@ -371,6 +377,51 @@ public:
 	[[nodiscard]] auto boundHit() const -> bool { return boundHit_; }
 	[[nodiscard]] auto currentThread() const -> int { return cur_; }
 	[[nodiscard]] auto numThreads() const -> size_t { return threads_.size(); }
+
+	void printRevisitXray() const
+	{
+		if (xray_.empty())
+			return;
+		struct Row {
+			uint64_t key;
+			uint64_t branches;
+			uint64_t events;
+			uint32_t loc;
+			unsigned op;
+			uint64_t sampleAddr;
+		};
+		std::vector<Row> rows;
+		rows.reserve(xray_.size());
+		for (const auto &[k, st] : xray_)
+			rows.push_back({k, st.branches, st.events, static_cast<uint32_t>(k >> 8),
+					static_cast<unsigned>(k & 0xff), st.sampleAddr});
+		std::ranges::sort(rows, [](const Row &a, const Row &b) {
+			if (a.branches != b.branches)
+				return a.branches > b.branches;
+			return a.events > b.events;
+		});
+		std::printf("Revisit hotspots (top 20 by spawned branches):\n");
+		const size_t limit = std::min<size_t>(rows.size(), 20);
+		for (size_t i = 0; i < limit; i++) {
+			const auto &r = rows[i];
+			if (r.branches == 0 && i >= 10)
+				break;
+			std::string where;
+			if (r.loc > 0 && r.loc <= locs_.size()) {
+				const auto &d = locs_[r.loc - 1];
+				where = d.functionName.empty()
+						? std::format("{}:{}", d.file, d.line)
+						: std::format("{}:{} ({})", d.file, d.line, d.functionName);
+			} else if (r.sampleAddr) {
+				where = std::format("<no-dbg> addr=0x{:x}", r.sampleAddr);
+			} else {
+				where = "<no-dbg>";
+			}
+			std::printf("  %8" PRIu64 " branches (%8" PRIu64 " events)  %-12s %s\n",
+				    r.branches, r.events,
+				    r.op < DPOR_OP_LAST ? opNames[r.op] : "?", where.c_str());
+		}
+	}
 
 	/* The guest stopped on its own (exit, crash) while thread cur_ was running */
 	void guestTerminated(const std::optional<std::string> &failure)
@@ -730,7 +781,7 @@ private:
 			     tid, tid, pos(tid).index, opNames[DPOR_DESC_OP(t.desc)], t.a, t.b, suffix);
 	}
 
-	auto lockAnnotation() const -> std::optional<Annotation>
+	auto lockAnnotation(ASize asize) const -> std::optional<Annotation>
 	{
 		if (!opts_.lockOpt)
 			return std::nullopt;
@@ -739,8 +790,8 @@ private:
 		return Annotation{AssumeType::Spinloop,
 				  Annotation::ExprVP(
 					  NeExpr<ModuleVarID>::create(
-						  RegisterExpr<ModuleVarID>::create(ASize(4).getBits(), 1U),
-						  ConcreteExpr<ModuleVarID>::create(ASize(4).getBits(),
+						  RegisterExpr<ModuleVarID>::create(asize.getBits(), 1U),
+						  ConcreteExpr<ModuleVarID>::create(asize.getBits(),
 										    SVal(1)))
 						  .release())};
 	}
@@ -777,7 +828,25 @@ private:
 		return v->get() & mask;
 	}
 
-	auto perform(int tid) -> Outcome { return performOp(tid); }
+	auto perform(int tid) -> Outcome
+	{
+		if (!opts_.revisitXray || errorReplay_)
+			return performOp(tid);
+		const auto desc = threads_[tid].desc;
+		const auto addr = threads_[tid].a;
+		const size_t wqBefore = driver_->workqueueSize();
+		const auto out = performOp(tid);
+		const size_t wqAfter = driver_->workqueueSize();
+		const uint64_t key = (static_cast<uint64_t>(DPOR_DESC_LOC(desc)) << 8) |
+				     static_cast<uint64_t>(DPOR_DESC_OP(desc));
+		auto &st = xray_[key];
+		++st.events;
+		if (wqAfter > wqBefore)
+			st.branches += (wqAfter - wqBefore);
+		if (st.sampleAddr == 0 && addr != 0)
+			st.sampleAddr = addr;
+		return out;
+	}
 
 	auto performOp(int tid) -> Outcome
 	{
@@ -1084,13 +1153,13 @@ private:
 				return out;
 			uint32_t v = op == DPOR_OP_MUTEX_INIT ? 0U : ~0U;
 			clearExecCoMax(*addr, asize);
-			store(t.a, sizeof(v), v);
+			store(t.a, size, v);
 			deliver(tid, 0);
 			return Outcome::Resume;
 		}
 		case DPOR_OP_MUTEX_LOCK: {
 			auto r = driver_->handleLockCasRead(dbg, pos(tid), SVal(mem), *addr, asize,
-							    lockAnnotation(), noDeps);
+							    lockAnnotation(asize), noDeps);
 			const auto *v = unpack(tid, r, out);
 			if (!v)
 				return out;
@@ -1190,7 +1259,13 @@ private:
 	uint64_t eventsThisRun_ = 0;
 	bool boundHit_ = false; /* a thread was stopped at the loop bound in this run */
 	std::string internalError_;
+	struct XrayStat {
+		uint64_t events = 0;
+		uint64_t branches = 0;
+		uint64_t sampleAddr = 0;
+	};
 	std::unordered_map<SAddr, CoEntry> execCoMax_; /* co-latest write executed so far per loc */
+	std::unordered_map<uint64_t, XrayStat> xray_;  /* (loc_id << 8 | op) -> revisit stats */
 };
 
 void usage(const char *argv0)
@@ -1202,6 +1277,7 @@ void usage(const char *argv0)
 		     "  --print-graphs            Print the execution graph of every complete execution\n"
 		     "  --print-blocked           Print the graphs of blocked executions as well\n"
 		     "  --print-error-trace       Print causal source trace on error\n"
+		     "  --revisit-xray            Print top source locations by spawned exploration branches\n"
 		     "  --print-outcomes          Histogram of the program's stdout over all complete executions\n"
 		     "  --show-output             Pass the guest's stdout/stderr through\n"
 		     "  --trace                   Log every event as it is added to the graph\n"
@@ -1241,6 +1317,8 @@ auto parseArgs(int argc, char **argv) -> Options
 			o.printBlocked = true;
 		} else if (a == "--print-error-trace") {
 			o.printErrorTrace = true;
+		} else if (a == "--revisit-xray") {
+			o.revisitXray = true;
 		} else if (a == "--show-output") {
 			o.showOutput = true;
 		} else if (a == "--print-outcomes") {
@@ -1500,6 +1578,8 @@ auto main(int argc, char **argv) -> int
 			std::printf("  %6" PRIu64 "x  %s\n", n, line.empty() ? "(no output)" : line.c_str());
 		}
 	}
+	if (opts.revisitXray)
+		ex.printRevisitXray();
 	std::printf("Guest runs: %" PRIu64 " (%" PRIu64 " replayed to report an error or warning), "
 		    "%" PRIu64 " events, at most %" PRIu64 " per run, %zu threads\n",
 		    runs, replays, events, maxEvents, maxThreads);

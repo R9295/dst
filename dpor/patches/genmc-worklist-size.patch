@@ -1,0 +1,13 @@
+diff --git a/genmc/genmc/Verification/WorkList.hpp b/genmc/genmc/Verification/WorkList.hpp
+--- a/genmc/genmc/Verification/WorkList.hpp
++++ b/genmc/genmc/Verification/WorkList.hpp
+@@ -35,6 +35,9 @@ public:
+ 	/** Returns whether this worklist is empty */
+ 	[[nodiscard]] auto empty() const -> bool { return wlist_.empty(); }
+ 
++	/** Returns the number of pending items in this worklist */
++	[[nodiscard]] auto size() const -> size_t { return wlist_.size(); }
++
+ 	/** Adds an item to the worklist */
+ 	void add(auto &&item) { wlist_.emplace_back(std::move(item)); }
+ 

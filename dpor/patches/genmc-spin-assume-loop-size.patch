@@ -1,7 +1,33 @@
+diff --git a/passes/passes/Transforms/InstAnnotator.cpp b/passes/passes/Transforms/InstAnnotator.cpp
+index 70ba918..dec0756 100644
+--- a/passes/passes/Transforms/InstAnnotator.cpp
++++ b/passes/passes/Transforms/InstAnnotator.cpp
+@@ -479,7 +479,11 @@ void InstAnnotator::annotateCASWithBackedgeCondDFS(Instruction *curr,
+ 			setAnnot(curr, ConcreteExpr<Value *>::createTrue());
+ 			return;
+ 		}
+-		UNREACHABLE();
++		/* Non-BranchInst terminators (e.g., Rust SwitchInst / InvokeInst) inside
++		 * backedgePaths have no modeled successors here; conservatively treat them as
++		 * possibly reaching the header so failedCASesLeadToHeader rejects the loop. */
++		setAnnot(curr, ConcreteExpr<Value *>::createTrue());
++		return;
+ 	}
+ 
+ 	/* If this is a branch instruction, create a select expression */
 diff --git a/passes/passes/Transforms/SpinAssumePass.cpp b/passes/passes/Transforms/SpinAssumePass.cpp
-index 814ae99..01d8af3 100644
+index 814ae99..a98f346 100644
 --- a/passes/passes/Transforms/SpinAssumePass.cpp
 +++ b/passes/passes/Transforms/SpinAssumePass.cpp
+@@ -341,7 +341,7 @@ static auto failedCASesLeadToHeader(const std::vector<AtomicCmpXchgInst *> &cass
+ 
+ 	std::vector<ExtractValueInst *> extracts;
+ 
+-	if (!tryGetCASResultExtracts(cass, extracts))
++	if (!tryGetCASResultExtracts(cass, extracts) || extracts.size() > 16)
+ 		return false;
+ 
+ 	std::vector<std::unique_ptr<SExpr<Value *>>> casConditions;
 @@ -640,6 +640,13 @@ static auto checkLoop(Loop *l, ModuleAnalysisManager &MAM, bool markStarts) -> b
  {
  	auto *header = l->getHeader();
@@ -16,3 +42,24 @@ index 814ae99..01d8af3 100644
  	if (!isBlockPHIClean(header) && !areBlockPHIsRelatedToLoopCASs(header, l))
  		return false;
  
+@@ -660,7 +667,9 @@ static auto checkLoop(Loop *l, ModuleAnalysisManager &MAM, bool markStarts) -> b
+ 			checkDynamically = true;
+ 			modified = true;
+ 			addPotentialSpinEndCallBeforeUnlock(latch, lastZNEEffect);
+-		} else if (isPathToHeaderEffectFree(latch, l, MAM, checkDynamically)) {
++		} else if ((isa<BranchInst>(latch->getTerminator()) ||
++			    isa<IndirectBrInst>(latch->getTerminator())) &&
++			   isPathToHeaderEffectFree(latch, l, MAM, checkDynamically)) {
+ 			/* If we have to dynamically validate the loop,
+ 			 * the above check will return false, but the path
+ 			 * may be checked dynamically */
+@@ -680,7 +689,8 @@ static auto checkLoop(Loop *l, ModuleAnalysisManager &MAM, bool markStarts) -> b
+ 		auto &DT = FAM.getResult<DominatorTreeAnalysis>(*header->getParent());
+ 		auto &LI = FAM.getResult<LoopAnalysis>(*header->getParent());
+ 		auto *preheader = llvm::InsertPreheaderForLoop(l, &DT, &LI, nullptr, false);
+-		addLoopBeginCallBeforeTerm(preheader);
++		if (preheader)
++			addLoopBeginCallBeforeTerm(preheader);
+ 	}
+ 
+ 	/* Two cases:

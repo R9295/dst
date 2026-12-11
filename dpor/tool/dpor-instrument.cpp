@@ -24,14 +24,18 @@
 #include "passes/Transforms/LocalSimplifyCFGPass.hpp"
 #include "passes/Transforms/SpinAssumePass.hpp"
 
+#include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/CommandLine.h>
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/Signals.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Transforms/IPO/FunctionAttrs.h>
-#include <llvm/Transforms/IPO/ModuleInliner.h>
+#include <llvm/Transforms/IPO/GlobalDCE.h>
+#include <llvm/Transforms/IPO/Inliner.h>
 #include <llvm/Transforms/Scalar/ADCE.h>
 #include <llvm/Transforms/Scalar/JumpThreading.h>
 #include <llvm/Transforms/Scalar/LoopDeletion.h>
@@ -41,6 +45,7 @@
 #include <llvm/Transforms/Utils/LoopSimplify.h>
 #include <llvm/Transforms/Utils/Mem2Reg.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <memory>
 
@@ -71,6 +76,7 @@ static cl::opt<bool> strict("strict",
 
 auto main(int argc, char **argv) -> int
 {
+	sys::PrintStackTraceOnErrorSignal(argv[0]);
 	cl::HideUnrelatedOptions(cat);
 	cl::ParseCommandLineOptions(argc, argv, "DPOR instrumentation for DetHV\n");
 
@@ -124,18 +130,42 @@ auto main(int argc, char **argv) -> int
 		pb.registerLoopAnalyses(lam);
 		pb.crossRegisterProxies(lam, fam, cgam, mam);
 
-		ModulePassManager mpm;
-		mpm.addPass(DporPass(&stats, DporPass::Stage::Prepare));
-		mpm.addPass(DeclareInternalsPass());
+		const bool logStages = std::getenv("DPOR_TIME_PASSES") != nullptr;
+		auto runStage = [&](const char *label, ModulePassManager &&stageMpm) {
+			auto t0 = std::chrono::steady_clock::now();
+			stageMpm.run(*mod, mam);
+			if (logStages) {
+				double s = std::chrono::duration<double>(
+						   std::chrono::steady_clock::now() - t0)
+						   .count();
+				errs() << "dpor-instrument: [stage] " << label << ": "
+				       << format("%.2f", s) << "s (funcs=" << mod->size() << ")\n";
+			}
+		};
+
 		{
+			ModulePassManager s;
+			s.addPass(DporPass(&stats, DporPass::Stage::Prepare));
+			s.addPass(DeclareInternalsPass());
+			runStage("Prepare", std::move(s));
+		}
+		{
+			ModulePassManager s;
 			FunctionPassManager preFpm;
 			preFpm.addPass(SROAPass(SROAOptions::PreserveCFG));
 			preFpm.addPass(PromotePass());
 			preFpm.addPass(LocalSimplifyCFGPass());
-			mpm.addPass(createModuleToFunctionPassAdaptor(std::move(preFpm)));
+			s.addPass(createModuleToFunctionPassAdaptor(std::move(preFpm)));
+			runStage("PreSROA", std::move(s));
 		}
-		mpm.addPass(ModuleInlinerPass());
 		{
+			ModulePassManager s;
+			s.addPass(ModuleInlinerWrapperPass(getInlineParams(75)));
+			s.addPass(GlobalDCEPass());
+			runStage("CGSCCInliner", std::move(s));
+		}
+		{
+			ModulePassManager s;
 			FunctionPassManager fpm;
 			fpm.addPass(SROAPass(SROAOptions::PreserveCFG));
 			fpm.addPass(PromotePass());
@@ -155,16 +185,29 @@ auto main(int argc, char **argv) -> int
 			fpm.addPass(EliminateCASPHIsPass());
 			fpm.addPass(JumpThreadingPass());
 			fpm.addPass(EliminateUnusedCodePass());
-			mpm.addPass(createModuleToFunctionPassAdaptor(std::move(fpm)));
+			s.addPass(createModuleToFunctionPassAdaptor(std::move(fpm)));
+			runStage("Cleanups", std::move(s));
 		}
-		if (!noSpinAssume)
-			mpm.addPass(SpinAssumePass(true));
+		if (!noSpinAssume) {
+			ModulePassManager s;
+			s.addPass(DeclareInternalsPass());
+			s.addPass(SpinAssumePass(true));
+			runStage("SpinAssume", std::move(s));
+		}
 		/* Infer captures(none) so moveEscapingAllocas does not move every &self / sret
 		 * stack temporary into the explored arena; DporPass clears Memory/NoSync attrs
 		 * after instrumentation so backend codegen never hoists/CSEs hook calls. */
-		mpm.addPass(createModuleToPostOrderCGSCCPassAdaptor(PostOrderFunctionAttrsPass()));
-		mpm.addPass(DporPass(&stats, DporPass::Stage::Instrument, unroll));
-		mpm.run(*mod, mam);
+		{
+			ModulePassManager s;
+			s.addPass(createModuleToPostOrderCGSCCPassAdaptor(
+				PostOrderFunctionAttrsPass()));
+			runStage("FunctionAttrs", std::move(s));
+		}
+		{
+			ModulePassManager s;
+			s.addPass(DporPass(&stats, DporPass::Stage::Instrument, unroll));
+			runStage("Instrument", std::move(s));
+		}
 	} else {
 		ModuleInfo modInfo(*mod);
 		if (!noGenmcPasses)
@@ -184,7 +227,18 @@ auto main(int argc, char **argv) -> int
 		errs() << "dpor-instrument: instrumented module failed verification\n";
 		return 1;
 	}
-	LLVMModule::printLLVMModule(*mod, outputFile);
+	if (StringRef(outputFile).ends_with(".bc")) {
+		std::error_code ec;
+		raw_fd_ostream out(outputFile, ec, sys::fs::OF_None);
+		if (ec) {
+			errs() << "dpor-instrument: cannot write " << outputFile << ": "
+			       << ec.message() << "\n";
+			return 1;
+		}
+		WriteBitcodeToFile(*mod, out);
+	} else {
+		LLVMModule::printLLVMModule(*mod, outputFile);
+	}
 
 	if (!quiet) {
 		errs() << "dpor-instrument: " << stats.loads << " atomic loads, " << stats.stores
